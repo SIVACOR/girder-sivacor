@@ -231,8 +231,8 @@ def test_an_oom_killed_analysis_is_reported_as_one(
     assert "memory" in log.lower()
     assert "GiB" in log
     assert "Check stdout/stderr" not in log
-    # Killed whole, so not described as partial -- even though the analysis
-    # runs under ``/bin/sh -c`` and a poll can catch the flag before sh exits.
+    # Killed whole, so not described as partial -- even though docker sets the
+    # flag a moment before it reports the exit, and a poll can land in between.
     assert "unknown state" not in log
 
     resp = get_submission_folder(server, user, job["_id"], submission_collection)
@@ -351,6 +351,82 @@ def test_an_oom_kill_inside_a_running_container_fails_the_run(
     # The stage row survives the in-loop teardown, measured half included.
     [row] = record["stages"]
     assert row["max_memory_bytes"]
+    # Whatever stopping the container exited with, it is not the analysis's.
+    assert row["exit_code"] is None
+
+
+_R_PRINTS_THEN_SLEEPS = """\
+cat("before the disk filled\\n")
+Sys.sleep(30)
+cat("after the disk filled\\n")
+"""
+
+
+@pytest.mark.plugin("sivacor")
+def test_a_run_stopped_for_disk_is_torn_down_like_any_other(
+    server,
+    db,
+    user,
+    eagerWorkerTasks,
+    fsAssetstore,
+    patched_gpg,
+    uploads_folder,
+    submission_collection,
+):
+    """The other failure the poll loop stops a run for, with the same teardown.
+
+    It lives here rather than beside the disk tests because it is the same
+    mechanism as the partial OOM above: until #163's review, ``OUT_OF_DISK`` was
+    raised from inside the loop, and so skipped uploading the researcher's
+    output and removing the container -- which, on a disk that is already full,
+    is the one thing that should not be left behind.
+    """
+    import docker
+    from girder.models.file import File
+
+    from girder_sivacor.models.execution_record import ExecutionRecord
+    from girder_sivacor.worker_plugin.lib import ORPHAN_LABEL_JOB
+
+    main_file = "main.R"
+    stages = [
+        {"image_name": "rocker/r-ver", "image_tag": "4.3.1", "main_file": main_file}
+    ]
+    fobj = single_file_package(
+        uploads_folder, user, main_file, _R_PRINTS_THEN_SLEEPS
+    )
+
+    shortfall = "Ran out of disk space: 0.4 GiB free, below the 2.0 GiB floor."
+    with mock.patch(
+        "girder_sivacor.worker_plugin.lib.disk_shortfall", return_value=shortfall
+    ):
+        resp = submit_sivacor_job(server, user, fobj, stages)
+    assertStatusOk(resp)
+
+    job = server.request(
+        path=f"/job/{resp.json['_id']}", method="GET", user=user
+    ).json
+    assert job["status"] == JobStatus.ERROR
+    log = "".join(job["log"])
+    assert shortfall in log
+    assert "after the disk filled" not in log
+
+    folder = get_submission_folder(
+        server, user, job["_id"], submission_collection
+    ).json[0]
+    stdout_id = folder["meta"].get("stdout_file_id")
+    assert stdout_id, "stdout was not uploaded"
+    with File().open(File().load(stdout_id, force=True)) as handle:
+        assert b"before the disk filled" in handle.read()
+
+    leftovers = docker.from_env().containers.list(
+        all=True, filters={"label": f"{ORPHAN_LABEL_JOB}={job['_id']}"}
+    )
+    assert not leftovers, [c.name for c in leftovers]
+
+    [record] = ExecutionRecord().find({})
+    assert record["error"]["code"] == FailureCode.OUT_OF_DISK.value
+    # Our own SIGTERM's exit status, not the analysis's: not kept.
+    assert record["stages"][0]["exit_code"] is None
 
 
 #: Exit 137 and nothing else to go on -- the state the daemon reports for an OOM
@@ -462,59 +538,81 @@ def test_a_run_within_its_cap_is_untouched(
 # --- the pieces, without docker -----------------------------------------------
 
 
-def _fake_container(*statuses):
-    """A container whose ``status`` walks through ``statuses``, one per fetch."""
-    containers = [mock.Mock(id="c", status=status) for status in statuses]
-    cli = mock.Mock()
-    cli.containers.get.side_effect = containers[1:]
-    return cli, containers[0]
+def _waits(*outcomes):
+    """A container whose ``wait(timeout=...)`` returns or raises ``outcomes``."""
+    container = mock.Mock(id="c")
+    container.wait.side_effect = list(outcomes)
+    return container
 
 
 def test_a_flagged_container_that_exits_in_the_grace_was_killed_whole():
-    """``/bin/sh -c`` outlives its OOM-killed child by a moment.
+    """Docker sets ``OOMKilled`` a moment before it reports PID 1's exit.
 
     A poll in that moment sees a running, flagged container; it must not be
     called a partial kill, or an ordinary OOM is misdescribed.
     """
-    from girder_sivacor.worker_plugin.lib import oom_grace
+    from girder_sivacor.worker_plugin.lib import exited_within
 
-    cli, container = _fake_container("running", "running", "exited")
-    with mock.patch("girder_sivacor.worker_plugin.lib.time.sleep"):
-        assert oom_grace(cli, container).status == "exited"
+    assert exited_within(_waits({"StatusCode": 137}), 5)
 
 
 def test_a_flagged_container_still_running_after_the_grace_is_partial():
-    from girder_sivacor.worker_plugin import lib
+    import requests
 
-    cli = mock.Mock()
-    cli.containers.get.return_value = mock.Mock(id="c", status="running")
-    clock = iter(range(1000))
-    with (
-        mock.patch.object(lib.time, "sleep"),
-        mock.patch.object(lib.time, "monotonic", lambda: next(clock)),
-    ):
-        result = lib.oom_grace(cli, mock.Mock(id="c", status="running"))
-    assert result.status == "running"
-    # Bounded by the grace, not by the container.
-    assert cli.containers.get.call_count <= lib.OOM_EXIT_GRACE_S
+    from girder_sivacor.worker_plugin.lib import exited_within
+
+    assert not exited_within(_waits(requests.exceptions.ReadTimeout()), 5)
+    assert not exited_within(_waits(requests.exceptions.ConnectionError()), 5)
 
 
-def test_a_stop_that_times_out_gives_up_instead_of_spinning():
-    """``stop_container`` retried forever, unpaced, on a ReadTimeout.
+def test_a_vanished_container_has_exited():
+    import docker
 
-    The partial-OOM check reaches it with exactly the containers likeliest to be
-    slow to die, and a spinning worker sends no heartbeat.
+    from girder_sivacor.worker_plugin.lib import exited_within
+
+    assert exited_within(_waits(docker.errors.NotFound("gone")), 5)
+
+
+@pytest.mark.parametrize(
+    "stop_failure",
+    ["timeout", "api_error"],
+)
+def test_a_failed_stop_falls_back_to_a_kill_and_never_raises(stop_failure):
+    """``stop_container`` once spun forever on a ReadTimeout, and let any other
+    docker error escape the poll loop -- skipping the teardown that uploads the
+    researcher's logs and reporting a docker error instead of the OOM.
+    """
+    import docker
+    import requests
+
+    from girder_sivacor.worker_plugin.lib import stop_container
+
+    container = _waits({"StatusCode": 137})
+    container.stop.side_effect = {
+        "timeout": requests.exceptions.ReadTimeout(),
+        "api_error": docker.errors.APIError("conflict"),
+    }[stop_failure]
+    assert stop_container(container) is True
+    container.kill.assert_called_once()
+
+
+def test_a_container_that_cannot_be_killed_is_reported_stuck_not_waited_on():
+    """A process in an uninterruptible wait outlives SIGKILL.
+
+    ``False`` is what tells the teardown not to block on the container, whose
+    streams and ``wait()`` would otherwise never return -- with no heartbeat
+    going out, so the job would be reaped as having lost its worker.
     """
     import requests
 
-    from girder_sivacor.worker_plugin import lib
+    from girder_sivacor.worker_plugin.lib import stop_container
 
-    container = mock.Mock(id="c", status="running")
+    container = _waits(requests.exceptions.ReadTimeout())
     container.stop.side_effect = requests.exceptions.ReadTimeout()
-    with mock.patch.object(lib.time, "sleep") as slept:
-        lib.stop_container(container)
-    assert container.reload.call_count == 10
-    assert slept.call_count == 10
+    container.kill.side_effect = requests.exceptions.ReadTimeout()
+    assert stop_container(container) is False
+    # Bounded: one wait, with a timeout.
+    assert container.wait.call_args.kwargs["timeout"] > 0
 
 
 @pytest.mark.parametrize("partial", [False, True])

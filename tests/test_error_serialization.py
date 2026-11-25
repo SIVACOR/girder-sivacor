@@ -111,15 +111,26 @@ RAISE_SITES = [
         "The analysis used more memory than this worker allows (56.8 GiB) and "
         "was stopped.",
         61 * GIB,
-        id="out_of_memory",  # lib.py:1217, detail=mem_limit
+        id="out_of_memory",  # lib.py:2389, detail=mem_limit
     ),
     pytest.param(
         FailureCode.OUT_OF_MEMORY,
-        "The analysis was stopped by the kernel for using too much memory.",
+        "The analysis ran out of memory and was stopped. Reduce the memory your "
+        "code needs.",
         None,
         # Same site, the branch where the host was too small to cap at all, so
         # container_memory_limit() returned None and there is no limit to quote.
-        id="out_of_memory-uncapped",  # lib.py:1217, detail=mem_limit is None
+        id="out_of_memory-uncapped",  # lib.py:2389, detail=mem_limit is None
+    ),
+    pytest.param(
+        FailureCode.OUT_OF_MEMORY,
+        "The analysis used more memory than this worker allows (56.8 GiB) and "
+        "was stopped. Some of its processes were killed for lack of memory; the "
+        "run was stopped rather than left to continue in an unknown state.",
+        61 * GIB,
+        # Same site, raised for a kill the poll loop saw inside a container
+        # that was still running (#163).
+        id="out_of_memory-partial",  # lib.py:2389, partial=True
     ),
     pytest.param(
         FailureCode.NONZERO_EXIT,

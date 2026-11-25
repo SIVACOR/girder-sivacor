@@ -1013,25 +1013,60 @@ def stata_error_code(stata_err: str | None) -> str | None:
     return None
 
 
-def stop_container(container: docker.models.containers.Container):
+#: How long :func:`stop_container` waits for a container to be gone after
+#: docker's own stop (SIGTERM, then SIGKILL after 10 s) has failed or timed out.
+STOP_EXIT_GRACE_S = 10
+
+
+def exited_within(container, seconds) -> bool:
+    """Whether ``container`` has exited, waiting up to ``seconds`` for it.
+
+    A container that is gone counts as exited. Any other docker or transport
+    error counts as not exited: the caller is deciding whether it is safe to
+    wait on the container, and "unknown" is not.
+    """
+    try:
+        container.wait(timeout=seconds)
+        return True
+    except docker.errors.NotFound:
+        return True
+    except (requests.exceptions.RequestException, docker.errors.DockerException):
+        return False
+
+
+def stop_container(container: docker.models.containers.Container) -> bool:
+    """Stop ``container``; ``True`` once it has exited. Never raises.
+
+    The poll loop calls this to end a run -- a cancel, an OOM kill, a full disk
+    -- and then hands over to the teardown that uploads the researcher's logs.
+    So an exception here would skip that teardown, and a container reported
+    stopped that is not would hang it: the teardown waits on the container's
+    log and stats streams and on ``container.wait()``, and nothing heartbeats
+    while it does. Hence: fall back to SIGKILL, bound the wait, and say
+    honestly whether it worked.
+
+    ``False`` is a process the kernel cannot kill -- one stuck in an
+    uninterruptible wait, say -- and the teardown must then not block on it.
+    """
     try:
         container.stop()
-    except requests.exceptions.ReadTimeout:
-        # Bounded and paced: this used to retry without counting down or
-        # sleeping, so a container slow to die spun the worker -- and stopped
-        # its heartbeat -- forever.
-        for _ in range(10):
-            container.reload()
-            if container.status == "exited":
-                break
-            time.sleep(1)
-        if container.status != "exited":
-            logger.error(f"Unable to stop container: {container.id}")
     except docker.errors.NotFound:
         logger.warning(f"Container {container.id} was already gone.")
-    except docker.errors.DockerException as dex:
-        logger.error(dex)
-        raise
+        return True
+    except (requests.exceptions.RequestException, docker.errors.DockerException):
+        logger.warning(
+            "Stopping container %s failed; killing it", container.id, exc_info=True
+        )
+        try:
+            container.kill()
+        except docker.errors.NotFound:
+            return True
+        except (requests.exceptions.RequestException, docker.errors.DockerException):
+            logger.exception("Killing container %s failed", container.id)
+    if exited_within(container, STOP_EXIT_GRACE_S):
+        return True
+    logger.error(f"Unable to stop container: {container.id}")
+    return False
 
 
 def find_named_files(project_dir, names):
@@ -2302,24 +2337,11 @@ def _free_space_note(submission) -> str:
 
 
 #: How long a container flagged ``OOMKilled`` while still running is given to
-#: exit by itself before the kill is treated as partial. It covers the moment
-#: between the kernel killing the analysis and ``/bin/sh -c``, its parent,
-#: exiting -- milliseconds in practice; seconds so a loaded host is not misread.
+#: exit by itself before the kill is treated as partial. An OOM kill of PID 1
+#: -- the interpreter, in every image family -- ends the container, but docker
+#: reports the exit a moment after it sets the flag, and a poll can land in
+#: between. Milliseconds in practice; seconds so a loaded host is not misread.
 OOM_EXIT_GRACE_S = 5
-
-
-def oom_grace(cli, container):
-    """Give an OOM-flagged container ``OOM_EXIT_GRACE_S`` to exit; return it.
-
-    Returns the freshest container object, still running if it did not exit. A
-    container that vanishes raises ``NotFound``, which the poll loop already
-    treats as the run having ended.
-    """
-    deadline = time.monotonic() + OOM_EXIT_GRACE_S
-    while container.status == "running" and time.monotonic() < deadline:
-        time.sleep(0.25)
-        container = cli.containers.get(container.id)
-    return container
 
 
 def out_of_memory_error(mem_limit, submission, partial=False) -> SubmissionError:
@@ -2623,12 +2645,15 @@ def recorded_run(api, submission, stage, env_vars):
         publisher.start()
 
         peak_disk = 0
-        # Set when the loop below stops a container the kernel has partly
-        # OOM-killed. Breaking out rather than raising there, like a cancel, so
-        # the teardown after the loop still uploads the researcher's logs and
-        # performance data, drains the last of the output and removes the
-        # container -- and then reports the OOM.
-        oom_partial = False
+        # Set when the loop below stops the container to fail the run -- a
+        # partial OOM kill, a full disk -- and raised only after the teardown
+        # that follows the loop. Breaking out rather than raising there, like a
+        # cancel, so the researcher's logs and performance data are still
+        # uploaded, the last of the output is drained and the container removed.
+        stop_error = None
+        # Set when stop_container could not get the container to exit. The
+        # teardown must then not wait on anything that ends only when it does.
+        stuck = False
 
         try:
             container = cli.containers.get(container.id)
@@ -2643,7 +2668,7 @@ def recorded_run(api, submission, stage, env_vars):
                 # and it reads back whether the run has been cancelled. It
                 # cannot raise; see CancelWatcher.
                 if checkin.poll():
-                    stop_container(container)
+                    stuck = not stop_container(container)
                     break
                 # A memcg OOM kills the highest-scoring *process*, not the
                 # container. In a multi-process analysis (a MATLAB parpool, R's
@@ -2663,39 +2688,43 @@ def recorded_run(api, submission, stage, env_vars):
                 # five days after the kills), and this container object is
                 # re-fetched every pass anyway, so the check costs nothing.
                 #
-                # Not every kill seen here is partial, though. The analysis runs
-                # under ``/bin/sh -c``, so an ordinary whole-analysis OOM kills
-                # the analysis while sh is still alive for a moment, and a poll
-                # in that moment sees a running, flagged container. A short
-                # grace tells the two apart: a container that exits by itself
-                # within it was killed whole, and is left to the post-exit check
-                # exactly as before #163.
+                # Not every kill seen here is partial, though. An ordinary OOM
+                # kills PID 1, and docker sets the flag a moment before it
+                # reports the exit, so a poll can land in between and see a
+                # running, flagged container. A short grace tells the two apart:
+                # a container that exits by itself within it was killed whole,
+                # and is left to the post-exit check exactly as before #163.
                 if (container.attrs.get("State") or {}).get("OOMKilled"):
-                    container = oom_grace(cli, container)
-                    if container.status != "running":
+                    if exited_within(container, OOM_EXIT_GRACE_S):
                         break
                     logger.warning(
                         "OOM kill inside running container %s; stopping it",
                         container.name,
                     )
-                    stop_container(container)
-                    oom_partial = True
+                    stuck = not stop_container(container)
+                    stop_error = out_of_memory_error(
+                        mem_limit, submission, partial=True
+                    )
                     break
                 now = time.monotonic()
                 if now - last_disk_sample >= DISK_SAMPLE_INTERVAL:
                     last_disk_sample = now
                     peak_disk = max(peak_disk, workspace_usage(submission))
                     if shortfall := disk_shortfall(submission):
-                        stop_container(container)
-                        raise SubmissionError(FailureCode.OUT_OF_DISK, shortfall)
+                        stuck = not stop_container(container)
+                        stop_error = SubmissionError(
+                            FailureCode.OUT_OF_DISK, shortfall
+                        )
+                        break
                 time.sleep(1)
                 container = cli.containers.get(container.id)
         except docker.errors.NotFound:
             pass
         except BaseException:
             # The run is being torn down by something that is not its container
-            # finishing -- a failed job-log write, a disk shortfall, a cancel, a
-            # bug. Everything below this handler is skipped, and the enclosing
+            # finishing -- a failed job-log write, a bug. (A cancel, an OOM kill
+            # and a full disk break out instead.) Everything below this handler
+            # is skipped, and the enclosing
             # TemporaryDirectory is deleted as this frame unwinds, so this is the
             # last moment the stats CSV can be read at all.
             #
@@ -2712,9 +2741,14 @@ def recorded_run(api, submission, stage, env_vars):
         # which is when a replication package is usually at its largest.
         peak_disk = max(peak_disk, workspace_usage(submission))
 
-        stats_thread.join()
+        # Both threads stream from the container and end when it does. One that
+        # could not be stopped never ends, so they get a bounded join instead --
+        # the output already relayed is kept either way, and nothing heartbeats
+        # while this blocks.
+        join_timeout = STOP_EXIT_GRACE_S if stuck else None
+        stats_thread.join(join_timeout)
         log_relay.drain(log_queue)
-        logging_thread.join()
+        logging_thread.join(join_timeout)
         publisher.stop()
         publisher.join()
 
@@ -2724,6 +2758,8 @@ def recorded_run(api, submission, stage, env_vars):
         # researcher's code for it.
         if checkin.canceled:
             ret = {"StatusCode": -123}
+        elif stuck:
+            ret = {"StatusCode": None}
         else:
             ret = container.wait()
 
@@ -2755,9 +2791,11 @@ def recorded_run(api, submission, stage, env_vars):
         # other way costs every OOM on a cgroup v2 host the only explanation it
         # can ever have, which is the failure this branch exists to prevent.
         #
-        # oom_partial needs no corroboration: the loop saw the flag itself, and
-        # stopped the container, so its exit code says nothing about memory.
-        oom_killed = oom_partial or oom_flagged or ret["StatusCode"] == 137
+        # Not asked at all when the loop stopped the container to fail the run:
+        # stop_error already says why, and the 137 is our own SIGKILL.
+        oom_killed = stop_error is None and (
+            oom_flagged or ret["StatusCode"] == 137
+        )
         if oom_killed and not oom_flagged:
             logger.warning(
                 "Container exited 137 without the daemon's OOMKilled flag; "
@@ -2820,8 +2858,15 @@ def recorded_run(api, submission, stage, env_vars):
         # finalize_job can still reach them: the performance_data file itself
         # lives in the submission folder and is deleted with it, which is
         # precisely the gap the execution record fills.
+        #
+        # No exit code for a run the loop stopped to fail it: the 137, 143 or 1
+        # that stopping produced says nothing about the analysis, and this row
+        # is kept forever.
         stage_telemetry.update(
-            measured_stage_telemetry(performance_data, ret.get("StatusCode"))
+            measured_stage_telemetry(
+                performance_data,
+                None if stop_error is not None else ret.get("StatusCode"),
+            )
         )
         api.upload_bytes(
             folder_id,
@@ -2937,9 +2982,13 @@ def recorded_run(api, submission, stage, env_vars):
             os.remove(log_file)
 
     try:
-        container.remove()
+        container.remove(force=stuck)
     except docker.errors.NotFound:
         pass
+    except (requests.exceptions.RequestException, docker.errors.DockerException):
+        # Left for the orphan sweep at the next worker start. Not a reason to
+        # lose the failure being reported below.
+        logger.exception("Could not remove container %s", container.id)
 
     if not checkin.canceled:
         # Before the generic branch: an OOM kill exits 137, which would otherwise
@@ -2950,12 +2999,14 @@ def recorded_run(api, submission, stage, env_vars):
         # move is the same for both, so they get the same message and the
         # distinction is kept in the worker log.
         #
-        # Since #163 there is a third route: the poll loop saw the flag on a
-        # container that outlived OOM_EXIT_GRACE_S, stopped it and broke out
-        # (oom_partial). It is raised here, not there, so the logs above are
-        # uploaded and the container removed first.
+        # A failure the poll loop stopped the run for -- since #163 including an
+        # OOM kill seen on a container that outlived OOM_EXIT_GRACE_S -- comes
+        # first, raised here rather than there so the logs above are uploaded
+        # and the container removed before it.
+        if stop_error is not None:
+            raise stop_error
         if oom_killed:
-            raise out_of_memory_error(mem_limit, submission, partial=oom_partial)
+            raise out_of_memory_error(mem_limit, submission)
         if ret["StatusCode"] != 0:
             # Classified HERE, not by the caller: recorded_run raises before it
             # returns, so a caller checking StatusCode itself never sees a
