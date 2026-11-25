@@ -1017,11 +1017,14 @@ def stop_container(container: docker.models.containers.Container):
     try:
         container.stop()
     except requests.exceptions.ReadTimeout:
-        tries = 10
-        while tries > 0:
+        # Bounded and paced: this used to retry without counting down or
+        # sleeping, so a container slow to die spun the worker -- and stopped
+        # its heartbeat -- forever.
+        for _ in range(10):
             container.reload()
             if container.status == "exited":
                 break
+            time.sleep(1)
         if container.status != "exited":
             logger.error(f"Unable to stop container: {container.id}")
     except docker.errors.NotFound:
@@ -2298,32 +2301,46 @@ def _free_space_note(submission) -> str:
     )
 
 
+#: How long a container flagged ``OOMKilled`` while still running is given to
+#: exit by itself before the kill is treated as partial. It covers the moment
+#: between the kernel killing the analysis and ``/bin/sh -c``, its parent,
+#: exiting -- milliseconds in practice; seconds so a loaded host is not misread.
+OOM_EXIT_GRACE_S = 5
+
+
+def oom_grace(cli, container):
+    """Give an OOM-flagged container ``OOM_EXIT_GRACE_S`` to exit; return it.
+
+    Returns the freshest container object, still running if it did not exit. A
+    container that vanishes raises ``NotFound``, which the poll loop already
+    treats as the run having ended.
+    """
+    deadline = time.monotonic() + OOM_EXIT_GRACE_S
+    while container.status == "running" and time.monotonic() < deadline:
+        time.sleep(0.25)
+        container = cli.containers.get(container.id)
+    return container
+
+
 def out_of_memory_error(mem_limit, submission, partial=False) -> SubmissionError:
     """The one explanation of an OOM kill, however it was caught.
 
-    Two sites raise this: the poll loop, when the daemon flags a kill inside a
-    container that is still running, and the post-exit check, when the kill took
-    the whole container. The researcher's next move is the same for both, so the
-    message is too; ``partial`` only adds why a run that may still have looked
-    busy was stopped.
+    The post-exit check raises it for every OOM kill, including the ones the
+    poll loop noticed while the container was still running and stopped. The
+    researcher's next move is the same for both, so the message is too;
+    ``partial`` only adds why a run that may still have looked busy was stopped.
     """
     if mem_limit is not None:
         # The cap is quoted from mem_limit rather than derived from the rung
         # that was asked for: the two can differ (a fleet whose default flavour
         # disagrees with the catalogue), and the figure that killed the run is
         # the true one. S1 property 3.
-        #
-        # "Choose a larger size" replaced "ask support about a larger worker"
-        # when the picker shipped (P4.2): a researcher can now do this
-        # themselves for the self-service rungs. The request route stays for
-        # the gated ones, named with the same words the picker labels them
-        # with, so the message and the form agree.
         message = (
             f"The analysis used more memory than this worker allows "
             f"({mem_limit / 1024**3:.1f} GiB) and was stopped."
         )
     else:
-        message = "The analysis was stopped by the kernel for using too much memory."
+        message = "The analysis ran out of memory and was stopped."
     if partial:
         # The researcher's own log may show their code carrying on -- a worker
         # pool re-running its intervals, say -- so say why that was not let
@@ -2333,11 +2350,20 @@ def out_of_memory_error(mem_limit, submission, partial=False) -> SubmissionError
             "stopped rather than left to continue in an unknown state."
         )
     if mem_limit is not None:
+        # "Choose a larger size" replaced "ask support about a larger worker"
+        # when the picker shipped (P4.2): a researcher can now do this
+        # themselves for the self-service rungs. The request route stays for
+        # the gated ones, named with the same words the picker labels them
+        # with, so the message and the form agree.
         message += (
             " Reduce the memory your code needs, or choose a larger worker size "
             "when you resubmit. Sizes marked 'by request' need approval -- "
             f"email {support_email(submission)} for one of those."
         )
+    else:
+        # An uncapped container is a host too small to spare the headroom, so
+        # there is no larger size to point at.
+        message += " Reduce the memory your code needs."
     return SubmissionError(FailureCode.OUT_OF_MEMORY, message, detail=mem_limit)
 
 
@@ -2636,7 +2662,18 @@ def recorded_run(api, submission, stage, env_vars):
                 # (measured on production 2026-11-25: `running OOMKilled=true`
                 # five days after the kills), and this container object is
                 # re-fetched every pass anyway, so the check costs nothing.
+                #
+                # Not every kill seen here is partial, though. The analysis runs
+                # under ``/bin/sh -c``, so an ordinary whole-analysis OOM kills
+                # the analysis while sh is still alive for a moment, and a poll
+                # in that moment sees a running, flagged container. A short
+                # grace tells the two apart: a container that exits by itself
+                # within it was killed whole, and is left to the post-exit check
+                # exactly as before #163.
                 if (container.attrs.get("State") or {}).get("OOMKilled"):
+                    container = oom_grace(cli, container)
+                    if container.status != "running":
+                        break
                     logger.warning(
                         "OOM kill inside running container %s; stopping it",
                         container.name,
@@ -2913,11 +2950,10 @@ def recorded_run(api, submission, stage, env_vars):
         # move is the same for both, so they get the same message and the
         # distinction is kept in the worker log.
         #
-        # Since #163 there is a third route, and usually the first to fire: the
-        # poll loop saw the flag while the container was still running, stopped
-        # it and broke out (oom_partial). It is raised here, not there, so the
-        # logs above are uploaded first. The flag and the 137 are then the
-        # backstop for a kill that landed between the last poll and the exit.
+        # Since #163 there is a third route: the poll loop saw the flag on a
+        # container that outlived OOM_EXIT_GRACE_S, stopped it and broke out
+        # (oom_partial). It is raised here, not there, so the logs above are
+        # uploaded and the container removed first.
         if oom_killed:
             raise out_of_memory_error(mem_limit, submission, partial=oom_partial)
         if ret["StatusCode"] != 0:

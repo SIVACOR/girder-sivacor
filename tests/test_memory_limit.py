@@ -30,7 +30,6 @@ tested here.
 import os
 import tarfile
 import tempfile
-import time
 from unittest import mock
 
 import pytest
@@ -232,15 +231,20 @@ def test_an_oom_killed_analysis_is_reported_as_one(
     assert "memory" in log.lower()
     assert "GiB" in log
     assert "Check stdout/stderr" not in log
+    # Killed whole, so not described as partial -- even though the analysis
+    # runs under ``/bin/sh -c`` and a poll can catch the flag before sh exits.
+    assert "unknown state" not in log
 
     resp = get_submission_folder(server, user, job["_id"], submission_collection)
     assertStatusOk(resp)
     assert resp.json[0]["meta"]["status"] == "failed"
 
 
-#: How long the parent outlives its killed child. The run has to fail long before
-#: this, so the margin between the two is the whole assertion.
-_PARENT_SLEEP_S = 300
+#: How long the parent outlives its killed child. Not a timing bound: the test
+#: tells the poll loop's catch from the post-exit backstop by the message, which
+#: only the loop marks as partial. This only has to comfortably exceed the
+#: kill plus one poll plus OOM_EXIT_GRACE_S, and is what a regression costs.
+_PARENT_SLEEP_S = 30
 
 #: A forked child allocates past the cap while the parent -- the container's
 #: first process -- sleeps. The kernel kills the child, which is the larger, and
@@ -256,7 +260,7 @@ cat("parent survived\\n")
 
 
 @pytest.mark.plugin("sivacor")
-def test_an_oom_kill_inside_a_running_container_fails_the_run_at_once(
+def test_an_oom_kill_inside_a_running_container_fails_the_run(
     server,
     db,
     user,
@@ -270,9 +274,11 @@ def test_an_oom_kill_inside_a_running_container_fails_the_run_at_once(
 
     Before #163 the only OOM check sat after ``container.wait()``, so a kill that
     took a child and spared the first process went unnoticed until the container
-    exited -- which, for the MATLAB run that prompted this, was never. Here it
-    would at least have been ``_PARENT_SLEEP_S`` later; the elapsed-time bound is
-    what tells the poll loop's check from the post-exit backstop.
+    exited -- which, for the MATLAB run that prompted this, was never. Here the
+    parent would eventually exit and the backstop would report a plain OOM, so
+    what tells the two apart is the partial-kill sentence, and the parent's last
+    line never being printed. Not wall-clock time: that would include the image
+    pull.
 
     And nothing is certified: a run part of which the kernel killed is not one a
     TRO can vouch for. But the run is torn down like any other that ends -- the
@@ -293,17 +299,12 @@ def test_an_oom_kill_inside_a_running_container_fails_the_run_at_once(
     ]
     fobj = single_file_package(uploads_folder, user, main_file, _R_CHILD_HOG)
 
-    started = time.monotonic()
     with mock.patch(
         "girder_sivacor.worker_plugin.lib.container_memory_limit",
         return_value=cap,
     ):
         resp = submit_sivacor_job(server, user, fobj, stages)
     assertStatusOk(resp)
-    elapsed = time.monotonic() - started
-    assert elapsed < _PARENT_SLEEP_S / 2, (
-        f"took {elapsed:.0f}s: the kill was not noticed until the parent exited"
-    )
 
     resp = server.request(path=f"/job/{resp.json['_id']}", method="GET", user=user)
     assertStatusOk(resp)
@@ -456,6 +457,88 @@ def test_a_run_within_its_cap_is_untouched(
     resp = server.request(path=f"/job/{resp.json['_id']}", method="GET", user=user)
     assertStatusOk(resp)
     assert resp.json["status"] == JobStatus.SUCCESS
+
+
+# --- the pieces, without docker -----------------------------------------------
+
+
+def _fake_container(*statuses):
+    """A container whose ``status`` walks through ``statuses``, one per fetch."""
+    containers = [mock.Mock(id="c", status=status) for status in statuses]
+    cli = mock.Mock()
+    cli.containers.get.side_effect = containers[1:]
+    return cli, containers[0]
+
+
+def test_a_flagged_container_that_exits_in_the_grace_was_killed_whole():
+    """``/bin/sh -c`` outlives its OOM-killed child by a moment.
+
+    A poll in that moment sees a running, flagged container; it must not be
+    called a partial kill, or an ordinary OOM is misdescribed.
+    """
+    from girder_sivacor.worker_plugin.lib import oom_grace
+
+    cli, container = _fake_container("running", "running", "exited")
+    with mock.patch("girder_sivacor.worker_plugin.lib.time.sleep"):
+        assert oom_grace(cli, container).status == "exited"
+
+
+def test_a_flagged_container_still_running_after_the_grace_is_partial():
+    from girder_sivacor.worker_plugin import lib
+
+    cli = mock.Mock()
+    cli.containers.get.return_value = mock.Mock(id="c", status="running")
+    clock = iter(range(1000))
+    with (
+        mock.patch.object(lib.time, "sleep"),
+        mock.patch.object(lib.time, "monotonic", lambda: next(clock)),
+    ):
+        result = lib.oom_grace(cli, mock.Mock(id="c", status="running"))
+    assert result.status == "running"
+    # Bounded by the grace, not by the container.
+    assert cli.containers.get.call_count <= lib.OOM_EXIT_GRACE_S
+
+
+def test_a_stop_that_times_out_gives_up_instead_of_spinning():
+    """``stop_container`` retried forever, unpaced, on a ReadTimeout.
+
+    The partial-OOM check reaches it with exactly the containers likeliest to be
+    slow to die, and a spinning worker sends no heartbeat.
+    """
+    import requests
+
+    from girder_sivacor.worker_plugin import lib
+
+    container = mock.Mock(id="c", status="running")
+    container.stop.side_effect = requests.exceptions.ReadTimeout()
+    with mock.patch.object(lib.time, "sleep") as slept:
+        lib.stop_container(container)
+    assert container.reload.call_count == 10
+    assert slept.call_count == 10
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_an_uncapped_oom_message_is_coherent_and_says_what_to_do(partial):
+    from girder_sivacor.worker_plugin.lib import out_of_memory_error
+
+    error = out_of_memory_error(None, {}, partial=partial)
+    message = str(error)
+    assert error.code is FailureCode.OUT_OF_MEMORY
+    # "Stopped by the kernel" beside "only some processes were killed" was the
+    # contradiction; neither half may claim the whole analysis was killed now.
+    assert "by the kernel" not in message
+    assert "Reduce the memory your code needs" in message
+    assert ("unknown state" in message) is partial
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_a_capped_oom_message_quotes_the_cap_either_way(partial):
+    from girder_sivacor.worker_plugin.lib import out_of_memory_error
+
+    message = str(out_of_memory_error(GIB, {}, partial=partial))
+    assert "(1.0 GiB)" in message
+    assert "choose a larger worker size" in message
+    assert ("unknown state" in message) is partial
 
 
 # --- what is kept about it ---------------------------------------------------
