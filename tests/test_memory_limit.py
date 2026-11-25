@@ -487,6 +487,75 @@ def test_a_failing_teardown_does_not_replace_why_the_run_was_stopped(
     assert not leftovers, [c.name for c in leftovers]
 
 
+@pytest.mark.plugin("sivacor")
+def test_a_container_that_would_not_stop_does_not_wedge_the_teardown(
+    server,
+    db,
+    user,
+    eagerWorkerTasks,
+    fsAssetstore,
+    patched_gpg,
+    uploads_folder,
+    submission_collection,
+):
+    """The teardown for a container ``stop_container`` gave up on.
+
+    A process in an uninterruptible wait cannot be produced on demand, so
+    ``stop_container`` is made to report failure after really stopping the
+    container. What is under test is the teardown that follows: it must not
+    wait on the container (``container.wait()`` and the stream threads would
+    never return, with no heartbeat going out), must still report why the run
+    was stopped, and must force the container out.
+    """
+    import docker
+
+    from girder_sivacor.models.execution_record import ExecutionRecord
+    from girder_sivacor.worker_plugin import lib
+
+    real_stop = lib.stop_container
+
+    def stop_but_report_stuck(container):
+        real_stop(container)
+        return False
+
+    main_file = "main.R"
+    stages = [
+        {"image_name": "rocker/r-ver", "image_tag": "4.3.1", "main_file": main_file}
+    ]
+    fobj = single_file_package(
+        uploads_folder, user, main_file, _R_PRINTS_THEN_SLEEPS
+    )
+
+    shortfall = "Ran out of disk space: 0.4 GiB free, below the 2.0 GiB floor."
+    with (
+        mock.patch.object(lib, "disk_shortfall", return_value=shortfall),
+        mock.patch.object(lib, "stop_container", stop_but_report_stuck),
+        mock.patch.object(
+            docker.models.containers.Container, "wait", autospec=True
+        ) as wait,
+    ):
+        resp = submit_sivacor_job(server, user, fobj, stages)
+    assertStatusOk(resp)
+
+    job = server.request(
+        path=f"/job/{resp.json['_id']}", method="GET", user=user
+    ).json
+    assert job["status"] == JobStatus.ERROR
+    assert shortfall in "".join(job["log"])
+    # Never waited on without a bound: stop_container's own wait has one, the
+    # teardown's would not have.
+    assert all(call.kwargs.get("timeout") for call in wait.call_args_list)
+
+    [record] = ExecutionRecord().find({})
+    assert record["error"]["code"] == FailureCode.OUT_OF_DISK.value
+    assert record["stages"][0]["exit_code"] is None
+
+    leftovers = docker.from_env().containers.list(
+        all=True, filters={"label": f"{lib.ORPHAN_LABEL_JOB}={job['_id']}"}
+    )
+    assert not leftovers, [c.name for c in leftovers]
+
+
 #: Exit 137 and nothing else to go on -- the state the daemon reports for an OOM
 #: kill it failed to observe. It has to be produced this way rather than by a
 #: real kill: PID 1 of a pid namespace ignores a SIGKILL sent from inside it, so
@@ -671,6 +740,41 @@ def test_a_container_that_cannot_be_killed_is_reported_stuck_not_waited_on():
     assert stop_container(container) is False
     # Bounded: one wait, with a timeout.
     assert container.wait.call_args.kwargs["timeout"] > 0
+
+
+def test_a_container_gone_before_it_could_be_stopped_has_stopped():
+    import docker
+
+    from girder_sivacor.worker_plugin.lib import stop_container
+
+    container = _waits()
+    container.stop.side_effect = docker.errors.NotFound("gone")
+    assert stop_container(container) is True
+    container.wait.assert_not_called()
+
+    container = _waits()
+    container.stop.side_effect = docker.errors.APIError("conflict")
+    container.kill.side_effect = docker.errors.NotFound("gone")
+    assert stop_container(container) is True
+
+
+@pytest.mark.parametrize("failure", ["not_found", "api_error", "timeout"])
+def test_removing_a_container_never_raises(failure):
+    """A container that cannot be removed is the orphan sweep's to clear, and
+    must not replace the failure the run is being reported with."""
+    import docker
+    import requests
+
+    from girder_sivacor.worker_plugin.lib import remove_container
+
+    container = mock.Mock(id="c")
+    container.remove.side_effect = {
+        "not_found": docker.errors.NotFound("gone"),
+        "api_error": docker.errors.APIError("in use"),
+        "timeout": requests.exceptions.ReadTimeout(),
+    }[failure]
+    remove_container(container, force=True)
+    container.remove.assert_called_once_with(force=True)
 
 
 def _stats_thread(tmp_path, readings):
