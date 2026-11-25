@@ -2298,6 +2298,49 @@ def _free_space_note(submission) -> str:
     )
 
 
+def out_of_memory_error(mem_limit, submission, partial=False) -> SubmissionError:
+    """The one explanation of an OOM kill, however it was caught.
+
+    Two sites raise this: the poll loop, when the daemon flags a kill inside a
+    container that is still running, and the post-exit check, when the kill took
+    the whole container. The researcher's next move is the same for both, so the
+    message is too; ``partial`` only adds why a run that may still have looked
+    busy was stopped.
+    """
+    if mem_limit is not None:
+        # The cap is quoted from mem_limit rather than derived from the rung
+        # that was asked for: the two can differ (a fleet whose default flavour
+        # disagrees with the catalogue), and the figure that killed the run is
+        # the true one. S1 property 3.
+        #
+        # "Choose a larger size" replaced "ask support about a larger worker"
+        # when the picker shipped (P4.2): a researcher can now do this
+        # themselves for the self-service rungs. The request route stays for
+        # the gated ones, named with the same words the picker labels them
+        # with, so the message and the form agree.
+        message = (
+            f"The analysis used more memory than this worker allows "
+            f"({mem_limit / 1024**3:.1f} GiB) and was stopped."
+        )
+    else:
+        message = "The analysis was stopped by the kernel for using too much memory."
+    if partial:
+        # The researcher's own log may show their code carrying on -- a worker
+        # pool re-running its intervals, say -- so say why that was not let
+        # continue.
+        message += (
+            " Some of its processes were killed for lack of memory; the run was "
+            "stopped rather than left to continue in an unknown state."
+        )
+    if mem_limit is not None:
+        message += (
+            " Reduce the memory your code needs, or choose a larger worker size "
+            "when you resubmit. Sizes marked 'by request' need approval -- "
+            f"email {support_email(submission)} for one of those."
+        )
+    return SubmissionError(FailureCode.OUT_OF_MEMORY, message, detail=mem_limit)
+
+
 def recorded_run(api, submission, stage, env_vars):
     cli = docker.from_env()
     info = cli.info()
@@ -2570,6 +2613,30 @@ def recorded_run(api, submission, stage, env_vars):
                 if checkin.poll():
                     stop_container(container)
                     break
+                # A memcg OOM kills the highest-scoring *process*, not the
+                # container. In a multi-process analysis (a MATLAB parpool, R's
+                # parallel, Python or Julia workers) the victim is usually a
+                # child, so the container lives on -- degraded, and sometimes
+                # wedged for good: #163's MATLAB lost half its pool and its
+                # graphics helper, finished on the survivors, then blocked
+                # forever on the dead helper, RUNNING with a fresh heartbeat for
+                # days. The post-exit check below never runs for a container
+                # that never exits.
+                #
+                # So any kill fails the run, at once. Once the kernel has taken
+                # part of an analysis there is no telling what state the rest is
+                # in, and "it recovered" is not something a TRO can certify.
+                # Docker sets the flag on a running container and it latches
+                # (measured on production 2026-11-25: `running OOMKilled=true`
+                # five days after the kills), and this container object is
+                # re-fetched every pass anyway, so the check costs nothing.
+                if (container.attrs.get("State") or {}).get("OOMKilled"):
+                    logger.warning(
+                        "OOM kill inside running container %s; stopping it",
+                        container.name,
+                    )
+                    stop_container(container)
+                    raise out_of_memory_error(mem_limit, submission, partial=True)
                 now = time.monotonic()
                 if now - last_disk_sample >= DISK_SAMPLE_INTERVAL:
                     last_disk_sample = now
@@ -2583,8 +2650,9 @@ def recorded_run(api, submission, stage, env_vars):
             pass
         except BaseException:
             # The run is being torn down by something that is not its container
-            # finishing -- a failed job-log write, a disk shortfall, a cancel, a
-            # bug. Everything below this handler is skipped, and the enclosing
+            # finishing -- a failed job-log write, a disk shortfall, an OOM kill
+            # inside a still-running container, a cancel, a bug. Everything
+            # below this handler is skipped, and the enclosing
             # TemporaryDirectory is deleted as this frame unwinds, so this is the
             # last moment the stats CSV can be read at all.
             #
@@ -2835,33 +2903,12 @@ def recorded_run(api, submission, stage, env_vars):
         # route above, the daemon's flag or the bare 137; the researcher's next
         # move is the same for both, so they get the same message and the
         # distinction is kept in the worker log.
+        #
+        # Since #163 this is the backstop: an OOM kill is usually caught by the
+        # poll loop while the container is still running. What reaches here is a
+        # kill that landed between the last poll and the exit, or a bare 137.
         if oom_killed:
-            raise SubmissionError(
-                FailureCode.OUT_OF_MEMORY,
-                (
-                    # The cap is quoted from mem_limit rather than derived from
-                    # the rung that was asked for: the two can differ (a fleet
-                    # whose default flavour disagrees with the catalogue), and
-                    # the figure that killed the run is the true one. S1
-                    # property 3.
-                    #
-                    # "Choose a larger size" replaced "ask support about a
-                    # larger worker" when the picker shipped (P4.2): a
-                    # researcher can now do this themselves for the self-service
-                    # rungs. The request route stays for the gated ones, named
-                    # with the same words the picker labels them with, so the
-                    # message and the form agree.
-                    f"The analysis used more memory than this worker allows "
-                    f"({mem_limit / 1024**3:.1f} GiB) and was stopped. Reduce the "
-                    "memory your code needs, or choose a larger worker size when "
-                    "you resubmit. Sizes marked 'by request' need approval -- "
-                    f"email {support_email(submission)} for one of those."
-                    if mem_limit is not None
-                    else "The analysis was stopped by the kernel for using too "
-                    "much memory."
-                ),
-                detail=mem_limit,
-            )
+            raise out_of_memory_error(mem_limit, submission)
         if ret["StatusCode"] != 0:
             # Classified HERE, not by the caller: recorded_run raises before it
             # returns, so a caller checking StatusCode itself never sees a

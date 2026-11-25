@@ -30,6 +30,7 @@ tested here.
 import os
 import tarfile
 import tempfile
+import time
 from unittest import mock
 
 import pytest
@@ -235,6 +236,92 @@ def test_an_oom_killed_analysis_is_reported_as_one(
     resp = get_submission_folder(server, user, job["_id"], submission_collection)
     assertStatusOk(resp)
     assert resp.json[0]["meta"]["status"] == "failed"
+
+
+#: How long the parent outlives its killed child. The run has to fail long before
+#: this, so the margin between the two is the whole assertion.
+_PARENT_SLEEP_S = 300
+
+#: A forked child allocates past the cap while the parent -- the container's
+#: first process -- sleeps. The kernel kills the child, which is the larger, and
+#: the container keeps running: #163's shape, a MATLAB parpool losing workers
+#: while ``MATLAB -batch`` lived on. The parent's line after the sleep must never
+#: be reached.
+_R_CHILD_HOG = f"""\
+p <- parallel::mcparallel({{ x <- numeric(150e6); length(x) }})
+Sys.sleep({_PARENT_SLEEP_S})
+cat("parent survived\\n")
+"""
+
+
+@pytest.mark.plugin("sivacor")
+def test_an_oom_kill_inside_a_running_container_fails_the_run_at_once(
+    server,
+    db,
+    user,
+    eagerWorkerTasks,
+    fsAssetstore,
+    patched_gpg,
+    uploads_folder,
+    submission_collection,
+):
+    """A partial OOM fails the run while the container is still alive.
+
+    Before #163 the only OOM check sat after ``container.wait()``, so a kill that
+    took a child and spared the first process went unnoticed until the container
+    exited -- which, for the MATLAB run that prompted this, was never. Here it
+    would at least have been ``_PARENT_SLEEP_S`` later; the elapsed-time bound is
+    what tells the poll loop's check from the post-exit backstop.
+
+    And nothing is certified: a run part of which the kernel killed is not one a
+    TRO can vouch for.
+    """
+    from girder_sivacor.models.execution_record import ExecutionRecord
+
+    cap = 256 * 1024**2
+    main_file = "main.R"
+    stages = [
+        {"image_name": "rocker/r-ver", "image_tag": "4.3.1", "main_file": main_file}
+    ]
+    fobj = single_file_package(uploads_folder, user, main_file, _R_CHILD_HOG)
+
+    started = time.monotonic()
+    with mock.patch(
+        "girder_sivacor.worker_plugin.lib.container_memory_limit",
+        return_value=cap,
+    ):
+        resp = submit_sivacor_job(server, user, fobj, stages)
+    assertStatusOk(resp)
+    elapsed = time.monotonic() - started
+    assert elapsed < _PARENT_SLEEP_S / 2, (
+        f"took {elapsed:.0f}s: the kill was not noticed until the parent exited"
+    )
+
+    resp = server.request(path=f"/job/{resp.json['_id']}", method="GET", user=user)
+    assertStatusOk(resp)
+    job = resp.json
+    assert job["status"] == JobStatus.ERROR
+
+    log = "".join(job["log"])
+    assert "parent survived" not in log
+    # The same explanation the post-exit check gives, plus why a run that may
+    # still have looked busy was stopped.
+    assert f"({cap / 1024**3:.1f} GiB)" in log
+    assert "unknown state" in log
+    assert "Check stdout/stderr" not in log
+
+    patched_gpg.return_value.sign.assert_not_called()
+
+    resp = get_submission_folder(server, user, job["_id"], submission_collection)
+    assertStatusOk(resp)
+    assert resp.json[0]["meta"]["status"] == "failed"
+
+    [record] = ExecutionRecord().find({})
+    assert record["error"]["code"] == FailureCode.OUT_OF_MEMORY.value
+    assert record["error"]["detail"] == cap
+    # The stage row survives the in-loop teardown, measured half included.
+    [row] = record["stages"]
+    assert row["max_memory_bytes"]
 
 
 #: Exit 137 and nothing else to go on -- the state the daemon reports for an OOM
