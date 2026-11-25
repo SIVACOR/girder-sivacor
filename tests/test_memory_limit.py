@@ -248,6 +248,7 @@ _PARENT_SLEEP_S = 300
 #: while ``MATLAB -batch`` lived on. The parent's line after the sleep must never
 #: be reached.
 _R_CHILD_HOG = f"""\
+cat("parent started\\n")
 p <- parallel::mcparallel({{ x <- numeric(150e6); length(x) }})
 Sys.sleep({_PARENT_SLEEP_S})
 cat("parent survived\\n")
@@ -274,9 +275,16 @@ def test_an_oom_kill_inside_a_running_container_fails_the_run_at_once(
     what tells the poll loop's check from the post-exit backstop.
 
     And nothing is certified: a run part of which the kernel killed is not one a
-    TRO can vouch for.
+    TRO can vouch for. But the run is torn down like any other that ends -- the
+    researcher's output and performance data are kept, and the container is
+    removed -- rather than abandoned mid-loop, which an earlier draft of this
+    fix did by raising from inside it.
     """
+    import docker
+    from girder.models.file import File
+
     from girder_sivacor.models.execution_record import ExecutionRecord
+    from girder_sivacor.worker_plugin.lib import ORPHAN_LABEL_JOB
 
     cap = 256 * 1024**2
     main_file = "main.R"
@@ -314,7 +322,27 @@ def test_an_oom_kill_inside_a_running_container_fails_the_run_at_once(
 
     resp = get_submission_folder(server, user, job["_id"], submission_collection)
     assertStatusOk(resp)
-    assert resp.json[0]["meta"]["status"] == "failed"
+    folder = resp.json[0]
+    assert folder["meta"]["status"] == "failed"
+
+    # The researcher's log is uploaded: the message tells them to look at it.
+    stdout_id = folder["meta"].get("stdout_file_id")
+    assert stdout_id, "stdout was not uploaded"
+    with File().open(File().load(stdout_id, force=True)) as handle:
+        assert b"parent started" in handle.read()
+    names = {
+        item["name"]
+        for item in server.request(
+            path="/item", params={"folderId": folder["_id"], "limit": 100}, user=user
+        ).json
+    }
+    assert "performance_data_stage_1.json" in names
+
+    # Removed now, not left for the next worker start's orphan sweep.
+    leftovers = docker.from_env().containers.list(
+        all=True, filters={"label": f"{ORPHAN_LABEL_JOB}={job['_id']}"}
+    )
+    assert not leftovers, [c.name for c in leftovers]
 
     [record] = ExecutionRecord().find({})
     assert record["error"]["code"] == FailureCode.OUT_OF_MEMORY.value

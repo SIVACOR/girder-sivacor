@@ -2597,6 +2597,12 @@ def recorded_run(api, submission, stage, env_vars):
         publisher.start()
 
         peak_disk = 0
+        # Set when the loop below stops a container the kernel has partly
+        # OOM-killed. Breaking out rather than raising there, like a cancel, so
+        # the teardown after the loop still uploads the researcher's logs and
+        # performance data, drains the last of the output and removes the
+        # container -- and then reports the OOM.
+        oom_partial = False
 
         try:
             container = cli.containers.get(container.id)
@@ -2636,7 +2642,8 @@ def recorded_run(api, submission, stage, env_vars):
                         container.name,
                     )
                     stop_container(container)
-                    raise out_of_memory_error(mem_limit, submission, partial=True)
+                    oom_partial = True
+                    break
                 now = time.monotonic()
                 if now - last_disk_sample >= DISK_SAMPLE_INTERVAL:
                     last_disk_sample = now
@@ -2650,9 +2657,8 @@ def recorded_run(api, submission, stage, env_vars):
             pass
         except BaseException:
             # The run is being torn down by something that is not its container
-            # finishing -- a failed job-log write, a disk shortfall, an OOM kill
-            # inside a still-running container, a cancel, a bug. Everything
-            # below this handler is skipped, and the enclosing
+            # finishing -- a failed job-log write, a disk shortfall, a cancel, a
+            # bug. Everything below this handler is skipped, and the enclosing
             # TemporaryDirectory is deleted as this frame unwinds, so this is the
             # last moment the stats CSV can be read at all.
             #
@@ -2711,7 +2717,10 @@ def recorded_run(api, submission, stage, env_vars):
         # ``kill -9`` their own analysis a misleading diagnosis; being wrong the
         # other way costs every OOM on a cgroup v2 host the only explanation it
         # can ever have, which is the failure this branch exists to prevent.
-        oom_killed = oom_flagged or ret["StatusCode"] == 137
+        #
+        # oom_partial needs no corroboration: the loop saw the flag itself, and
+        # stopped the container, so its exit code says nothing about memory.
+        oom_killed = oom_partial or oom_flagged or ret["StatusCode"] == 137
         if oom_killed and not oom_flagged:
             logger.warning(
                 "Container exited 137 without the daemon's OOMKilled flag; "
@@ -2904,11 +2913,13 @@ def recorded_run(api, submission, stage, env_vars):
         # move is the same for both, so they get the same message and the
         # distinction is kept in the worker log.
         #
-        # Since #163 this is the backstop: an OOM kill is usually caught by the
-        # poll loop while the container is still running. What reaches here is a
-        # kill that landed between the last poll and the exit, or a bare 137.
+        # Since #163 there is a third route, and usually the first to fire: the
+        # poll loop saw the flag while the container was still running, stopped
+        # it and broke out (oom_partial). It is raised here, not there, so the
+        # logs above are uploaded first. The flag and the 137 are then the
+        # backstop for a kill that landed between the last poll and the exit.
         if oom_killed:
-            raise out_of_memory_error(mem_limit, submission)
+            raise out_of_memory_error(mem_limit, submission, partial=oom_partial)
         if ret["StatusCode"] != 0:
             # Classified HERE, not by the caller: recorded_run raises before it
             # returns, so a caller checking StatusCode itself never sees a
