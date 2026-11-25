@@ -204,9 +204,18 @@ class DockerStatsCollectorThread(Thread):
         self.daemon = True
         self.container = container
         self.output_path = output_path
+        self._stopped = Event()
         #: Readings actually recorded. ``recorded_run`` uses this to say *why* a
         #: metric is missing instead of silently emitting NaN.
         self.samples = 0
+
+    def stop(self):
+        """Stop recording, for a container that will not stop by itself.
+
+        Its output directory is about to be deleted, and a write into it would
+        put a misleading traceback in the job log.
+        """
+        self._stopped.set()
 
     def container_finished(self, ts):
         try:
@@ -238,6 +247,8 @@ class DockerStatsCollectorThread(Thread):
         except docker.errors.NotFound:
             return
         for d in stream:
+            if self._stopped.is_set():
+                break
             # Metrics are best-effort: a malformed reading must not raise in a
             # daemon thread, where it would surface only as an unhandled-exception
             # warning and silently stop collection for the rest of the run.
@@ -264,19 +275,30 @@ class DockerStatsCollectorThread(Thread):
                 f" {bytes_in} / {bytes_out}, {blkio_rd} / {blkio_wr},"
                 f" {d.get('pids_stats', {}).get('current', 0)}\n"
             )
-            with open(self.output_path, mode="a") as fp:
-                fp.write(line)
-            with open(self.output_path + ".csv", mode="a") as fp:
-                mem_usage, mem_limit = self.calculate_memory(d, convert=False)
-                bytes_in, bytes_out = self.calculate_network_bytes(d, convert=False)
-                blkio_rd, blkio_wr = self.calculate_blkio_bytes(d, convert=False)
-                csv_line = (
-                    f'"{ts}",{cpu_percent:.2f},{mem_usage},{mem_limit},'
-                    f"{bytes_in},{bytes_out},{blkio_rd},{blkio_wr},"
-                    f"{d.get('pids_stats', {}).get('current', 0)},"
-                    f"{self.calculate_cpu_seconds(d):.3f}\n"
-                )
-                fp.write(csv_line)
+            try:
+                self._write(d, ts, line, cpu_percent)
+            except OSError:
+                # Told to stop between the check above and here, and the
+                # directory went with it. Anything else is a real failure.
+                if self._stopped.is_set():
+                    break
+                raise
+
+    def _write(self, d, ts, line, cpu_percent):
+        """Append one reading to the text and CSV logs."""
+        with open(self.output_path, mode="a") as fp:
+            fp.write(line)
+        with open(self.output_path + ".csv", mode="a") as fp:
+            mem_usage, mem_limit = self.calculate_memory(d, convert=False)
+            bytes_in, bytes_out = self.calculate_network_bytes(d, convert=False)
+            blkio_rd, blkio_wr = self.calculate_blkio_bytes(d, convert=False)
+            csv_line = (
+                f'"{ts}",{cpu_percent:.2f},{mem_usage},{mem_limit},'
+                f"{bytes_in},{bytes_out},{blkio_rd},{blkio_wr},"
+                f"{d.get('pids_stats', {}).get('current', 0)},"
+                f"{self.calculate_cpu_seconds(d):.3f}\n"
+            )
+            fp.write(csv_line)
 
     @staticmethod
     def convert_size(size_bytes, binary=True):
@@ -1067,6 +1089,20 @@ def stop_container(container: docker.models.containers.Container) -> bool:
         return True
     logger.error(f"Unable to stop container: {container.id}")
     return False
+
+
+def remove_container(container, force=False):
+    """Remove an analysis container. Never raises.
+
+    One that cannot be removed is left for the orphan sweep at the next worker
+    start -- not a reason to lose the failure being reported.
+    """
+    try:
+        container.remove(force=force)
+    except docker.errors.NotFound:
+        pass
+    except (requests.exceptions.RequestException, docker.errors.DockerException):
+        logger.exception("Could not remove container %s", container.id)
 
 
 def find_named_files(project_dir, names):
@@ -2630,8 +2666,17 @@ def recorded_run(api, submission, stage, env_vars):
         container_kwargs["environment"], user_env
     )
 
-    logging_thread = Thread(target=logging_worker, args=(log_queue, container))
-    with tempfile.TemporaryDirectory() as container_temp_path:
+    # A daemon, like the other two: when the container cannot be stopped its
+    # log stream never ends, and a non-daemon thread on it would hold up the
+    # worker's own shutdown until the container died.
+    logging_thread = Thread(
+        target=logging_worker, args=(log_queue, container), daemon=True
+    )
+    # ignore_cleanup_errors: a stats thread on a container that could not be
+    # stopped may still be writing here as it is deleted (it is told to stop,
+    # but can be mid-write), and a failed rmtree must not replace the failure
+    # being reported.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as container_temp_path:
         dstats_tmppath = os.path.join(container_temp_path, "dockerstats")
         stats_thread = DockerStatsCollectorThread(container, dstats_tmppath)
         publisher = LogPublisher(
@@ -2736,259 +2781,272 @@ def recorded_run(api, submission, stage, env_vars):
             stage_telemetry.update(measured_stage_telemetry(performance_data))
             raise
 
-        # A run shorter than one heartbeat never sampled above, and would report
-        # nothing at all. This also catches output written right at the end,
-        # which is when a replication package is usually at its largest.
-        peak_disk = max(peak_disk, workspace_usage(submission))
-
-        # Both threads stream from the container and end when it does. One that
-        # could not be stopped never ends, so they get a bounded join instead --
-        # the output already relayed is kept either way, and nothing heartbeats
-        # while this blocks.
-        join_timeout = STOP_EXIT_GRACE_S if stuck else None
-        stats_thread.join(join_timeout)
-        log_relay.drain(log_queue)
-        logging_thread.join(join_timeout)
-        publisher.stop()
-        publisher.join()
-
-        # The latch, not a fresh question: if the loop above stopped the
-        # container because of a cancel, container.wait() would report the
-        # SIGKILL as 137 and the classification below would blame the
-        # researcher's code for it.
-        if checkin.canceled:
-            ret = {"StatusCode": -123}
-        elif stuck:
-            ret = {"StatusCode": None}
-        else:
-            ret = container.wait()
-
-        container.reload()
-        # Read before container.remove() further down, which takes the state with
-        # it. Docker sets this when the kernel OOM-killed the container's cgroup;
-        # the exit code is an indistinguishable 137, the same as any SIGKILL.
-        oom_flagged = bool((container.attrs.get("State") or {}).get("OOMKilled"))
-        # The flag is not trustworthy enough to be the only evidence. Under
-        # cgroup v2 the daemon learns of the kill by observing
-        # ``memory.events:oom_kill`` on a cgroup that is already being torn down,
-        # so a container that dies a second into its run can have its exit
-        # processed first and report ``OOMKilled: false`` for a kill the kernel
-        # certainly performed. Under cgroup v1 the eventfd latches before the
-        # exit and the flag is deterministic -- which is why this is invisible on
-        # a dev box booted with ``systemd.unified_cgroup_hierarchy=0`` and shows
-        # up only in CI. Seen 2026-09-16 on ubuntu-24.04: the R case of
-        # test_an_oom_killed_analysis_is_reported_as_one died mid-allocation with
-        # its stdout cut off and was reported as "check stdout/stderr", while the
-        # Stata case -- which lives ~8 s rather than ~1 s -- was flagged
-        # correctly in the same run.
-        #
-        # So an exit of 137 is taken as the same failure. A cancel is latched to
-        # -123 above, and nothing else in this process kills the analysis
-        # container: the orphan sweep only touches containers left behind by a
-        # *previous* worker incarnation. On this fleet an unordered SIGKILL is
-        # the OOM killer. Being wrong here costs a researcher who really did
-        # ``kill -9`` their own analysis a misleading diagnosis; being wrong the
-        # other way costs every OOM on a cgroup v2 host the only explanation it
-        # can ever have, which is the failure this branch exists to prevent.
-        #
-        # Not asked at all when the loop stopped the container to fail the run:
-        # stop_error already says why, and the 137 is our own SIGKILL.
-        oom_killed = stop_error is None and (
-            oom_flagged or ret["StatusCode"] == 137
-        )
-        if oom_killed and not oom_flagged:
-            logger.warning(
-                "Container exited 137 without the daemon's OOMKilled flag; "
-                "reporting it as an OOM kill. Expected on cgroup v2, where the "
-                "flag is lost for short-lived containers."
-            )
-        logger.info(f"Container exited with status: {ret['StatusCode']}")
-        logger.info("Collecting performance data...")
-        performance_data.update(
-            {
-                "ImageRepoTags": container.image.attrs.get("RepoTags", []),
-                "ImageRepoDigests": container.image.attrs.get("RepoDigests", []),
-                "StartedAt": container.attrs["State"]["StartedAt"],
-                "FinishedAt": container.attrs["State"]["FinishedAt"],
-            }
-        )
-        performance_data.update({"DockerRunArgs": json.dumps(container_kwargs)})
-        # The two halves of "how much disk did this run need": the workspace it
-        # grew, and the image it had to have on the machine first. Kept apart
-        # because only the first is the researcher's to control, and an analysis
-        # image is a gigabyte or more on its own -- reporting the sum would make
-        # every Stata run look like a storage hog.
-        performance_data["MaxDiskUsage"] = peak_disk
+        # Everything from here to the raise below can fail -- most likely on
+        # the very disk the loop just stopped the run for, copying the docker
+        # log into the workspace. Such a failure must not replace the reason
+        # the run was stopped, or a full disk is recorded as an OSError.
         try:
-            # **ImageSize is the COMPRESSED size on this fleet, not the on-disk
-            # footprint**, and the difference is a factor of ~2.5 for every family
-            # except dynare. Measured 2026-08-22 (C5.3): a rocker/r-ver:4.6.1 run
-            # recorded 0.341 GiB, exactly that image's compressed manifest total,
-            # while the same image occupies 0.88 GiB unpacked under a classic
-            # overlay2 docker.
-            #
-            # docker's `Size` normally means unpacked. The likely cause is the
-            # containerd image store, which accounts the content store rather than
-            # the snapshot -- unconfirmed, and one `docker info | grep -i
-            # snapshotter` on a worker settles it. The measurement holds either way.
-            #
-            # **So do not add this to MaxDiskUsage and call it disk used.** C5.3's
-            # first pass did exactly that and understated every image by the
-            # compression ratio. Worse, the footprint is not even the unpacked size:
-            # docker.io 29 defaults to the containerd image store, which keeps the
-            # compressed blobs *and* the snapshot, so the disk cost is roughly
-            # compressed + unpacked -- about twice this figure for dynare and ~3.5x
-            # for the others.
-            #
-            # The raw figure is kept as-is rather than converted here, because what a
-            # run *reports* should be what it observed, not a derived number a later
-            # reader cannot check. The conversion belongs wherever a footprint is
-            # actually needed, and _IMAGE_FAMILY_COMPRESSED_GB's note says what is
-            # still unmeasured about it.
-            performance_data["ImageSize"] = cli.images.get(image_reference).attrs[
-                "Size"
-            ]
-        except Exception:
-            logger.warning(
-                "Could not determine size of %s", image_reference, exc_info=True
-            )
-        aggregate_container_stats(dstats_tmppath, performance_data)
-        # Completes the row appended before the run, rather than adding a second
-        # one -- the static half is already in it. Same numbers, kept where
-        # finalize_job can still reach them: the performance_data file itself
-        # lives in the submission folder and is deleted with it, which is
-        # precisely the gap the execution record fills.
-        #
-        # No exit code for a run the loop stopped to fail it: the 137, 143 or 1
-        # that stopping produced says nothing about the analysis, and this row
-        # is kept forever.
-        stage_telemetry.update(
-            measured_stage_telemetry(
-                performance_data,
-                None if stop_error is not None else ret.get("StatusCode"),
-            )
-        )
-        api.upload_bytes(
-            folder_id,
-            # allow_nan=False is a tripwire: a non-finite float here would be
-            # written as an invalid JSON literal rather than rejected.
-            json.dumps(performance_data, cls=NpEncoder, allow_nan=False).encode(
-                "utf-8"
-            ),
-            performance_data_name(stage_num),
-            mime_type="text/plain",
-            item_type="performance_data",
-        )
-        logger.info("Performance data collected and uploaded.")
+            # A run shorter than one heartbeat never sampled above, and would report
+            # nothing at all. This also catches output written right at the end,
+            # which is when a replication package is usually at its largest.
+            peak_disk = max(peak_disk, workspace_usage(submission))
 
-        # Dump run std{out,err} and entrypoint used.
-        main_file = stage["main_file"]
-        log_files = {}
-        for stdout, stderr, key in [
-            (True, False, "stdout"),
-            (False, True, "stderr"),
-        ]:
-            target_file = os.path.join(container_temp_path, key)
-            if key != "dockerstats":
-                with open(target_file, "wb") as fp:
-                    fp.write(container.logs(stdout=stdout, stderr=stderr))
-                logger.info(f"Dumped docker {key} to {target_file}")
+            # Both threads stream from the container and end when it does. One that
+            # could not be stopped never ends, so they get a bounded join instead --
+            # the output already relayed is kept either way, and nothing heartbeats
+            # while this blocks.
+            join_timeout = STOP_EXIT_GRACE_S if stuck else None
+            if stuck:
+                # Its CSV lives in a directory deleted at the end of this
+                # block; one that outlives the join must stop writing there.
+                stats_thread.stop()
+            stats_thread.join(join_timeout)
+            log_relay.drain(log_queue)
+            logging_thread.join(join_timeout)
+            publisher.stop()
+            publisher.join()
 
-        logger.info(
-            "Checking for extra log files containing stdout content, which may be "
-            "generated by R or Stata if the main file is detected in the project."
-        )
-        main_file_noext = os.path.splitext(main_file)[0]
-        extra_logfile = None
-        if main_file.endswith(".R"):
-            extra_logfile = main_file_noext + ".Rout"
-            logger.info(f"Looking for R log file: {extra_logfile}")
-        elif main_file.endswith(".do") or is_stata(image_reference):
-            extra_logfile = main_file_noext.split(".", 1)[0] + ".log"
-            logger.info(f"Looking for Stata log file: {extra_logfile}")
-        else:
-            logger.info(
-                f"Cannot infer log file for main file {main_file}, skipping..."
-            )
-
-        stata_err = None
-        if extra_logfile:
-            target_file = os.path.join(container_temp_path, "stdout")
-            # find .Rout files if stdout is empty and R
-            msg = f"\n\n===== Additional log content from {extra_logfile} =====\n\n"
-            for root, dirs, files in os.walk(project_dir):
-                for file in files:
-                    if file == extra_logfile:
-                        with open(os.path.join(root, file), "rb") as fp:
-                            with open(target_file, "ab") as out_f:
-                                out_f.write(msg.encode("utf-8"))
-                                shutil.copyfileobj(fp, out_f)
-                            if is_stata(image_reference):
-                                fp.seek(0)
-                                log_content = fp.read()
-                                log_content = log_content.decode(
-                                    "utf-8", errors="ignore"
-                                )
-                                for secret in known_secrets:
-                                    log_content = log_content.replace(secret, MASK)
-                                stata_err = stata_error(log_content)
-                        break
-
-        # Download existing log file if present, so we can append to it instead of overwriting
-        for key in ["stdout", "stderr", "dockerstats"]:
-            target_file = os.path.join(container_temp_path, key)
-            if not os.path.isfile(target_file):
-                print(f"{key} file not found, skipping...")
-                continue
-
-            # obfuscate secrets in the log file before uploading,
-            # line by line to avoid memory issues with large files
-            with (
-                open(target_file, "rb") as fp,
-                open(target_file + ".tmp", "wb") as out_f,
-            ):
-                for line in fp:
-                    line_decoded = line.decode("utf-8", errors="ignore")
-                    for secret in known_secrets:
-                        line_decoded = line_decoded.replace(secret, MASK)
-                    out_f.write(line_decoded.encode("utf-8"))
-            os.replace(target_file + ".tmp", target_file)
-
-            log_file = f"/tmp/{key}-{submission['job_id']}"
-            log_obj = api.file(folder_meta.get(f"{key}_file_id"))
-            if log_obj:
-                api.download_file(log_obj["_id"], log_file)
-
-            stage_stamp = f"\n\n===== Stage {stage_num} Output =====\n\n"
-            with open(target_file, "rb") as fp:
-                logger.info(
-                    f"Reading {key} from {target_file} and appending to {log_file}..."
-                )
-                with open(log_file, "ab") as out_f:
-                    out_f.write(stage_stamp.encode("utf-8"))
-                    shutil.copyfileobj(fp, out_f)
-
-            log_files[key] = target_file
-            if log_obj:
-                api.replace_file(log_obj["_id"], log_file)
-                api.annotate_item_type(log_obj, key)
+            # The latch, not a fresh question: if the loop above stopped the
+            # container because of a cancel, container.wait() would report the
+            # SIGKILL as 137 and the classification below would blame the
+            # researcher's code for it.
+            if checkin.canceled:
+                ret = {"StatusCode": -123}
+            elif stuck:
+                ret = {"StatusCode": None}
             else:
-                # Keep the job-stamped basename; upload_workspace pulls these
-                # into the zip under the name Girder knows them by.
-                fobj = api.upload_file(
-                    folder_id, log_file, mime_type="text/plain", item_type=key
-                )
-                api.set_folder_metadata(folder_id, {f"{key}_file_id": str(fobj["_id"])})
-            os.remove(log_file)
+                ret = container.wait()
 
-    try:
-        container.remove(force=stuck)
-    except docker.errors.NotFound:
-        pass
-    except (requests.exceptions.RequestException, docker.errors.DockerException):
-        # Left for the orphan sweep at the next worker start. Not a reason to
-        # lose the failure being reported below.
-        logger.exception("Could not remove container %s", container.id)
+            container.reload()
+            # Read before container.remove() further down, which takes the state with
+            # it. Docker sets this when the kernel OOM-killed the container's cgroup;
+            # the exit code is an indistinguishable 137, the same as any SIGKILL.
+            oom_flagged = bool((container.attrs.get("State") or {}).get("OOMKilled"))
+            # The flag is not trustworthy enough to be the only evidence. Under
+            # cgroup v2 the daemon learns of the kill by observing
+            # ``memory.events:oom_kill`` on a cgroup that is already being torn down,
+            # so a container that dies a second into its run can have its exit
+            # processed first and report ``OOMKilled: false`` for a kill the kernel
+            # certainly performed. Under cgroup v1 the eventfd latches before the
+            # exit and the flag is deterministic -- which is why this is invisible on
+            # a dev box booted with ``systemd.unified_cgroup_hierarchy=0`` and shows
+            # up only in CI. Seen 2026-09-16 on ubuntu-24.04: the R case of
+            # test_an_oom_killed_analysis_is_reported_as_one died mid-allocation with
+            # its stdout cut off and was reported as "check stdout/stderr", while the
+            # Stata case -- which lives ~8 s rather than ~1 s -- was flagged
+            # correctly in the same run.
+            #
+            # So an exit of 137 is taken as the same failure. A cancel is latched to
+            # -123 above, and nothing else in this process kills the analysis
+            # container: the orphan sweep only touches containers left behind by a
+            # *previous* worker incarnation. On this fleet an unordered SIGKILL is
+            # the OOM killer. Being wrong here costs a researcher who really did
+            # ``kill -9`` their own analysis a misleading diagnosis; being wrong the
+            # other way costs every OOM on a cgroup v2 host the only explanation it
+            # can ever have, which is the failure this branch exists to prevent.
+            #
+            # Not asked at all when the loop stopped the container to fail the run:
+            # stop_error already says why, and the 137 is our own SIGKILL.
+            oom_killed = stop_error is None and (
+                oom_flagged or ret["StatusCode"] == 137
+            )
+            if oom_killed and not oom_flagged:
+                logger.warning(
+                    "Container exited 137 without the daemon's OOMKilled flag; "
+                    "reporting it as an OOM kill. Expected on cgroup v2, where the "
+                    "flag is lost for short-lived containers."
+                )
+            logger.info(f"Container exited with status: {ret['StatusCode']}")
+            logger.info("Collecting performance data...")
+            performance_data.update(
+                {
+                    "ImageRepoTags": container.image.attrs.get("RepoTags", []),
+                    "ImageRepoDigests": container.image.attrs.get("RepoDigests", []),
+                    "StartedAt": container.attrs["State"]["StartedAt"],
+                    "FinishedAt": container.attrs["State"]["FinishedAt"],
+                }
+            )
+            performance_data.update({"DockerRunArgs": json.dumps(container_kwargs)})
+            # The two halves of "how much disk did this run need": the workspace it
+            # grew, and the image it had to have on the machine first. Kept apart
+            # because only the first is the researcher's to control, and an analysis
+            # image is a gigabyte or more on its own -- reporting the sum would make
+            # every Stata run look like a storage hog.
+            performance_data["MaxDiskUsage"] = peak_disk
+            try:
+                # **ImageSize is the COMPRESSED size on this fleet, not the on-disk
+                # footprint**, and the difference is a factor of ~2.5 for every family
+                # except dynare. Measured 2026-08-22 (C5.3): a rocker/r-ver:4.6.1 run
+                # recorded 0.341 GiB, exactly that image's compressed manifest total,
+                # while the same image occupies 0.88 GiB unpacked under a classic
+                # overlay2 docker.
+                #
+                # docker's `Size` normally means unpacked. The likely cause is the
+                # containerd image store, which accounts the content store rather than
+                # the snapshot -- unconfirmed, and one `docker info | grep -i
+                # snapshotter` on a worker settles it. The measurement holds either way.
+                #
+                # **So do not add this to MaxDiskUsage and call it disk used.** C5.3's
+                # first pass did exactly that and understated every image by the
+                # compression ratio. Worse, the footprint is not even the unpacked size:
+                # docker.io 29 defaults to the containerd image store, which keeps the
+                # compressed blobs *and* the snapshot, so the disk cost is roughly
+                # compressed + unpacked -- about twice this figure for dynare and ~3.5x
+                # for the others.
+                #
+                # The raw figure is kept as-is rather than converted here, because what a
+                # run *reports* should be what it observed, not a derived number a later
+                # reader cannot check. The conversion belongs wherever a footprint is
+                # actually needed, and _IMAGE_FAMILY_COMPRESSED_GB's note says what is
+                # still unmeasured about it.
+                performance_data["ImageSize"] = cli.images.get(image_reference).attrs[
+                    "Size"
+                ]
+            except Exception:
+                logger.warning(
+                    "Could not determine size of %s", image_reference, exc_info=True
+                )
+            aggregate_container_stats(dstats_tmppath, performance_data)
+            # Completes the row appended before the run, rather than adding a second
+            # one -- the static half is already in it. Same numbers, kept where
+            # finalize_job can still reach them: the performance_data file itself
+            # lives in the submission folder and is deleted with it, which is
+            # precisely the gap the execution record fills.
+            #
+            # No exit code for a run the loop stopped to fail it: the 137, 143 or 1
+            # that stopping produced says nothing about the analysis, and this row
+            # is kept forever.
+            stage_telemetry.update(
+                measured_stage_telemetry(
+                    performance_data,
+                    None if stop_error is not None else ret.get("StatusCode"),
+                )
+            )
+            api.upload_bytes(
+                folder_id,
+                # allow_nan=False is a tripwire: a non-finite float here would be
+                # written as an invalid JSON literal rather than rejected.
+                json.dumps(performance_data, cls=NpEncoder, allow_nan=False).encode(
+                    "utf-8"
+                ),
+                performance_data_name(stage_num),
+                mime_type="text/plain",
+                item_type="performance_data",
+            )
+            logger.info("Performance data collected and uploaded.")
+
+            # Dump run std{out,err} and entrypoint used.
+            main_file = stage["main_file"]
+            log_files = {}
+            for stdout, stderr, key in [
+                (True, False, "stdout"),
+                (False, True, "stderr"),
+            ]:
+                target_file = os.path.join(container_temp_path, key)
+                if key != "dockerstats":
+                    with open(target_file, "wb") as fp:
+                        fp.write(container.logs(stdout=stdout, stderr=stderr))
+                    logger.info(f"Dumped docker {key} to {target_file}")
+
+            logger.info(
+                "Checking for extra log files containing stdout content, which may be "
+                "generated by R or Stata if the main file is detected in the project."
+            )
+            main_file_noext = os.path.splitext(main_file)[0]
+            extra_logfile = None
+            if main_file.endswith(".R"):
+                extra_logfile = main_file_noext + ".Rout"
+                logger.info(f"Looking for R log file: {extra_logfile}")
+            elif main_file.endswith(".do") or is_stata(image_reference):
+                extra_logfile = main_file_noext.split(".", 1)[0] + ".log"
+                logger.info(f"Looking for Stata log file: {extra_logfile}")
+            else:
+                logger.info(
+                    f"Cannot infer log file for main file {main_file}, skipping..."
+                )
+
+            stata_err = None
+            if extra_logfile:
+                target_file = os.path.join(container_temp_path, "stdout")
+                # find .Rout files if stdout is empty and R
+                msg = f"\n\n===== Additional log content from {extra_logfile} =====\n\n"
+                for root, dirs, files in os.walk(project_dir):
+                    for file in files:
+                        if file == extra_logfile:
+                            with open(os.path.join(root, file), "rb") as fp:
+                                with open(target_file, "ab") as out_f:
+                                    out_f.write(msg.encode("utf-8"))
+                                    shutil.copyfileobj(fp, out_f)
+                                if is_stata(image_reference):
+                                    fp.seek(0)
+                                    log_content = fp.read()
+                                    log_content = log_content.decode(
+                                        "utf-8", errors="ignore"
+                                    )
+                                    for secret in known_secrets:
+                                        log_content = log_content.replace(secret, MASK)
+                                    stata_err = stata_error(log_content)
+                            break
+
+            # Download existing log file if present, so we can append to it instead of overwriting
+            for key in ["stdout", "stderr", "dockerstats"]:
+                target_file = os.path.join(container_temp_path, key)
+                if not os.path.isfile(target_file):
+                    print(f"{key} file not found, skipping...")
+                    continue
+
+                # obfuscate secrets in the log file before uploading,
+                # line by line to avoid memory issues with large files
+                with (
+                    open(target_file, "rb") as fp,
+                    open(target_file + ".tmp", "wb") as out_f,
+                ):
+                    for line in fp:
+                        line_decoded = line.decode("utf-8", errors="ignore")
+                        for secret in known_secrets:
+                            line_decoded = line_decoded.replace(secret, MASK)
+                        out_f.write(line_decoded.encode("utf-8"))
+                os.replace(target_file + ".tmp", target_file)
+
+                log_file = f"/tmp/{key}-{submission['job_id']}"
+                log_obj = api.file(folder_meta.get(f"{key}_file_id"))
+                if log_obj:
+                    api.download_file(log_obj["_id"], log_file)
+
+                stage_stamp = f"\n\n===== Stage {stage_num} Output =====\n\n"
+                with open(target_file, "rb") as fp:
+                    logger.info(
+                        f"Reading {key} from {target_file} and appending to {log_file}..."
+                    )
+                    with open(log_file, "ab") as out_f:
+                        out_f.write(stage_stamp.encode("utf-8"))
+                        shutil.copyfileobj(fp, out_f)
+
+                log_files[key] = target_file
+                if log_obj:
+                    api.replace_file(log_obj["_id"], log_file)
+                    api.annotate_item_type(log_obj, key)
+                else:
+                    # Keep the job-stamped basename; upload_workspace pulls these
+                    # into the zip under the name Girder knows them by.
+                    fobj = api.upload_file(
+                        folder_id, log_file, mime_type="text/plain", item_type=key
+                    )
+                    api.set_folder_metadata(folder_id, {f"{key}_file_id": str(fobj["_id"])})
+                os.remove(log_file)
+        except BaseException as cleanup_error:
+            if stop_error is None:
+                raise
+            logger.exception("Teardown failed after the run was stopped")
+            # Best-effort, as in the loop's own handler: the stage row may not
+            # have been completed yet, and both calls swallow their own errors.
+            performance_data["MaxDiskUsage"] = peak_disk
+            aggregate_container_stats(dstats_tmppath, performance_data)
+            stage_telemetry.update(measured_stage_telemetry(performance_data))
+            remove_container(container, force=True)
+            raise stop_error from cleanup_error
+
+    remove_container(container, force=stuck)
 
     if not checkin.canceled:
         # Before the generic branch: an OOM kill exits 137, which would otherwise

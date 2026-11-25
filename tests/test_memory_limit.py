@@ -429,6 +429,64 @@ def test_a_run_stopped_for_disk_is_torn_down_like_any_other(
     assert record["stages"][0]["exit_code"] is None
 
 
+@pytest.mark.plugin("sivacor")
+def test_a_failing_teardown_does_not_replace_why_the_run_was_stopped(
+    server,
+    db,
+    user,
+    eagerWorkerTasks,
+    fsAssetstore,
+    patched_gpg,
+    uploads_folder,
+    submission_collection,
+):
+    """The teardown after a stop can fail -- on a full disk, most likely, which
+    is the very thing the run was stopped for. It used to come out as an
+    ``OSError`` in the permanent record instead of ``out_of_disk``.
+    """
+    import docker
+
+    from girder_sivacor.models.execution_record import ExecutionRecord
+    from girder_sivacor.worker_plugin.lib import ORPHAN_LABEL_JOB
+
+    main_file = "main.R"
+    stages = [
+        {"image_name": "rocker/r-ver", "image_tag": "4.3.1", "main_file": main_file}
+    ]
+    fobj = single_file_package(
+        uploads_folder, user, main_file, _R_PRINTS_THEN_SLEEPS
+    )
+
+    shortfall = "Ran out of disk space: 0.4 GiB free, below the 2.0 GiB floor."
+    with (
+        mock.patch(
+            "girder_sivacor.worker_plugin.lib.disk_shortfall", return_value=shortfall
+        ),
+        # Named only in the teardown, so this fails it and nothing else.
+        mock.patch(
+            "girder_sivacor.worker_plugin.lib.performance_data_name",
+            side_effect=OSError(28, "No space left on device"),
+        ),
+    ):
+        resp = submit_sivacor_job(server, user, fobj, stages)
+    assertStatusOk(resp)
+
+    job = server.request(
+        path=f"/job/{resp.json['_id']}", method="GET", user=user
+    ).json
+    assert job["status"] == JobStatus.ERROR
+    assert shortfall in "".join(job["log"])
+
+    [record] = ExecutionRecord().find({})
+    assert record["error"]["code"] == FailureCode.OUT_OF_DISK.value
+    assert record["stages"], "the stage row must survive a failed teardown"
+
+    leftovers = docker.from_env().containers.list(
+        all=True, filters={"label": f"{ORPHAN_LABEL_JOB}={job['_id']}"}
+    )
+    assert not leftovers, [c.name for c in leftovers]
+
+
 #: Exit 137 and nothing else to go on -- the state the daemon reports for an OOM
 #: kill it failed to observe. It has to be produced this way rather than by a
 #: real kill: PID 1 of a pid namespace ignores a SIGKILL sent from inside it, so
@@ -613,6 +671,55 @@ def test_a_container_that_cannot_be_killed_is_reported_stuck_not_waited_on():
     assert stop_container(container) is False
     # Bounded: one wait, with a timeout.
     assert container.wait.call_args.kwargs["timeout"] > 0
+
+
+def _stats_thread(tmp_path, readings):
+    """A collector over ``readings``, with the arithmetic stubbed out."""
+    from girder_sivacor.worker_plugin.lib import DockerStatsCollectorThread
+
+    container = mock.Mock()
+    container.stats.return_value = iter(readings)
+    thread = DockerStatsCollectorThread(container, str(tmp_path / "dockerstats"))
+    thread.calculate_memory = mock.Mock(return_value=(0, 0))
+    thread.calculate_network_bytes = mock.Mock(return_value=(0, 0))
+    thread.calculate_blkio_bytes = mock.Mock(return_value=(0, 0))
+    thread.calculate_cpu_percent = mock.Mock(return_value=0.0)
+    return thread
+
+
+_READING = {"read": "2026-11-25T00:00:00Z"}
+
+
+def test_a_stopped_stats_thread_records_nothing_more(tmp_path):
+    """Its directory is deleted after a container that would not stop is given
+    up on; the thread outlives that, and must not write there."""
+    thread = _stats_thread(tmp_path, [_READING, _READING])
+    with mock.patch.object(thread, "_write") as write:
+        write.side_effect = lambda *args: thread.stop()
+        thread.run()
+    write.assert_called_once()
+
+
+def test_a_write_racing_the_deletion_ends_the_thread_quietly(tmp_path):
+    """Told to stop between the check and the write: a traceback in the job
+    log here would read as a second failure."""
+    thread = _stats_thread(tmp_path, [_READING])
+
+    def deleted_under_it(*args):
+        thread.stop()
+        raise FileNotFoundError("dockerstats")
+
+    with mock.patch.object(thread, "_write", side_effect=deleted_under_it):
+        thread.run()
+
+
+def test_a_write_failure_while_running_is_still_an_error(tmp_path):
+    thread = _stats_thread(tmp_path, [_READING])
+    with (
+        mock.patch.object(thread, "_write", side_effect=OSError("disk")),
+        pytest.raises(OSError),
+    ):
+        thread.run()
 
 
 @pytest.mark.parametrize("partial", [False, True])
