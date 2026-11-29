@@ -1,3 +1,4 @@
+import json
 import os
 import tarfile
 import tempfile
@@ -5,7 +6,10 @@ import tempfile
 import pytest
 from girder.models.file import File
 from girder_jobs.constants import JobStatus
+from girder_jobs.models.job import Job
 from pytest_girder.assertions import assertStatusOk
+
+from girder_sivacor.models.trs_version import TrsVersion
 
 from .conftest import (
     assert_submission_metadata,
@@ -72,6 +76,16 @@ def test_simple_run(
         "completed",
         expected_files,
     )
+
+    # The pinned TRS profile version reaches the signed declaration, where a
+    # verifier can follow it back once the job and the folder are gone.
+    pinned = Job().load(job["_id"], force=True)["meta"]["trs_version"]
+    assert submission_folder["meta"]["trs_version"] == pinned
+    tro_file = File().load(submission_folder["meta"]["tro_file_id"], force=True)
+    with File().open(tro_file) as f:
+        trs = json.load(f)["@graph"][0]["trov:wasAssembledBy"]
+    assert trs["sivacor:trsVersion"] == pinned
+    assert trs["sivacor:trsProfileSha256"] == TrsVersion().find_version(pinned)["sha256"]
 
 
 @pytest.mark.plugin("sivacor")

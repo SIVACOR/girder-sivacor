@@ -27,6 +27,7 @@ from girder_plugin_worker.utils import getWorkerApiUrl
 from . import alerts, chain, image_tags, tro_profile, usage
 from .errors import FailureCode
 from .models.execution_record import ExecutionRecord
+from .models.trs_version import TrsVersion
 from .settings import PluginSettings, support_email
 from .statuses import CANCELING, DELETABLE, FAILED
 from .telemetry import safe_step, sanitize_failure, sanitize_record
@@ -601,6 +602,11 @@ def verify_upload_complete(file):
     )
 
 
+def _trs_version_document(doc):
+    """A recorded TRS profile version as the public routes return it."""
+    return {key: doc[key] for key in ("version", "sha256", "created", "profile")}
+
+
 def build_submission_chain(job, file, stages, secrets):
     """Assemble the celery chain that runs one submission.
 
@@ -851,6 +857,9 @@ class SIVACOR(Resource):
         self.route("GET", ("image_catalog",), self.get_image_catalog)
         self.route("GET", ("tro_profile",), self.get_tro_profile)
         self.route("PUT", ("tro_profile",), self.set_tro_profile)
+        self.route("GET", ("trs",), self.get_current_trs_version)
+        self.route("GET", ("trs", "versions"), self.list_trs_versions)
+        self.route("GET", ("trs", ":version"), self.get_trs_version)
         self.route("GET", ("worker_sizes",), self.get_worker_sizes)
         self.route("GET", ("volume_quota",), self.get_volume_quota)
         self.route("GET", ("volume_usage",), self.get_volume_usage)
@@ -942,13 +951,17 @@ class SIVACOR(Resource):
             if image_name not in tags or tag not in tags.get(image_name, []):
                 raise ValidationException(f"Invalid image: {image_reference}")
 
+        # Pinned now, before anything is created, so the TRO declares the
+        # profile in force when the researcher submitted rather than whatever
+        # it is by the first TRO step -- under targeted assignment that can be
+        # well after, past the wait for an instance and the image pulls (TRACE
+        # issue #48). prepare_submission reads the pin back off the job.
+        trs = tro_profile.pinned_version()
         # A claim the TRS profile does not back fails the submission when its
         # run is recorded, after the analysis has run -- so it is refused here.
         # The profile is not made to declare it instead: that would have a
         # deployment that cannot enforce it say that it can, in every TRO.
-        undeclared = tro_profile.undeclared_requests(
-            Setting().get(PluginSettings.TRO_PROFILE) or {}
-        )
+        undeclared = tro_profile.undeclared_requests(trs["profile"] or {})
         for stage in stages:
             for field, capability in undeclared.items():
                 if stage.get(field, False):
@@ -990,6 +1003,10 @@ class SIVACOR(Resource):
                 # then be assigned as well -- that is two workers on one
                 # workspace. The controller assigns only what is marked here.
                 "awaiting_assignment": assigned,
+                # Not a chain argument: a worker still on an older image takes
+                # six, and would fail every new submission with a seventh.
+                # Read off the job instead, such a worker just ignores it.
+                "trs_version": trs["version"],
             }
         }
         if assigned:
@@ -2324,6 +2341,65 @@ class SIVACOR(Resource):
     def set_tro_profile(self, profile):
         tro_profile.set_profile(profile)
         return tro_profile.status()
+
+    # The three routes below are public on purpose (TRACE issue #48): what a
+    # TRS claims about itself has to be readable *before* anyone submits, and a
+    # verifier holding a TRO has to be able to follow its sivacor:trsVersion
+    # back without an account. Nothing here is secret -- every profile is
+    # already copied into each TRO the deployment signs. What stays admin-only
+    # is GET /sivacor/tro_profile, whose 'warnings' are written for operators.
+
+    @access.public
+    @autoDescribeRoute(
+        Description("The TRS profile a submission made now would declare.")
+        .notes(
+            "The latest recorded version, in the same shape as "
+            "GET /sivacor/trs/{version}."
+        )
+    )
+    def get_current_trs_version(self):
+        return _trs_version_document(tro_profile.pinned_version())
+
+    @access.public
+    @autoDescribeRoute(
+        Description("Every recorded version of the TRS profile, newest first.")
+        .notes(
+            "Without the profiles themselves; fetch one with "
+            "GET /sivacor/trs/{version}. 'count' is the total, so a page "
+            "says how much of the history it covers."
+        )
+        .pagingParams(defaultSort="_id", defaultSortDir=-1)
+    )
+    def list_trs_versions(self, limit, offset, sort):
+        cursor = TrsVersion().find(
+            {}, limit=limit, offset=offset, sort=sort, fields={"profile": False}
+        )
+        return {
+            "count": TrsVersion().collection.count_documents({}),
+            "versions": [
+                {key: doc[key] for key in ("version", "sha256", "created")}
+                for doc in cursor
+            ],
+        }
+
+    @access.public
+    @autoDescribeRoute(
+        Description("One recorded version of the TRS profile.")
+        .notes(
+            "Versions are immutable and numbered from 1; every value "
+            "sivacor.tro_profile has taken is one, and a TRO names the one it "
+            "declares as sivacor:trsVersion. 'sha256' covers the profile "
+            "serialized as tro-utils signs a declaration (sorted keys, "
+            "two-space indent) -- the TRO's sivacor:trsProfileSha256."
+        )
+        .param("version", "The version number.", dataType="integer", paramType="path")
+        .errorResponse("No such version.", 404)
+    )
+    def get_trs_version(self, version):
+        doc = TrsVersion().find_version(version)
+        if doc is None:
+            raise RestException(f"No TRS profile version {version}.", code=404)
+        return _trs_version_document(doc)
 
     # DATA_READ rather than the bare @access.user every other handler here uses,
     # and that is deliberate: sivacor-girderfs authenticates with a DATA_READ
