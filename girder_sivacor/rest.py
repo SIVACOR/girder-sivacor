@@ -602,6 +602,11 @@ def verify_upload_complete(file):
     )
 
 
+def _trs_version_document(doc):
+    """A recorded TRS profile version as the public routes return it."""
+    return {key: doc[key] for key in ("version", "sha256", "created", "profile")}
+
+
 def build_submission_chain(job, file, stages, secrets):
     """Assemble the celery chain that runs one submission.
 
@@ -852,6 +857,8 @@ class SIVACOR(Resource):
         self.route("GET", ("image_catalog",), self.get_image_catalog)
         self.route("GET", ("tro_profile",), self.get_tro_profile)
         self.route("PUT", ("tro_profile",), self.set_tro_profile)
+        self.route("GET", ("trs",), self.get_current_trs_version)
+        self.route("GET", ("trs", "versions"), self.list_trs_versions)
         self.route("GET", ("trs", ":version"), self.get_trs_version)
         self.route("GET", ("worker_sizes",), self.get_worker_sizes)
         self.route("GET", ("volume_quota",), self.get_volume_quota)
@@ -2335,15 +2342,55 @@ class SIVACOR(Resource):
         tro_profile.set_profile(profile)
         return tro_profile.status()
 
-    @access.admin
+    # The three routes below are public on purpose (TRACE issue #48): what a
+    # TRS claims about itself has to be readable *before* anyone submits, and a
+    # verifier holding a TRO has to be able to follow its sivacor:trsVersion
+    # back without an account. Nothing here is secret -- every profile is
+    # already copied into each TRO the deployment signs. What stays admin-only
+    # is GET /sivacor/tro_profile, whose 'warnings' are written for operators.
+
+    @access.public
+    @autoDescribeRoute(
+        Description("The TRS profile a submission made now would declare.")
+        .notes(
+            "The latest recorded version, in the same shape as "
+            "GET /sivacor/trs/{version}."
+        )
+    )
+    def get_current_trs_version(self):
+        return _trs_version_document(tro_profile.pinned_version())
+
+    @access.public
+    @autoDescribeRoute(
+        Description("Every recorded version of the TRS profile, newest first.")
+        .notes(
+            "Without the profiles themselves; fetch one with "
+            "GET /sivacor/trs/{version}. 'count' is the total, so a page "
+            "says how much of the history it covers."
+        )
+        .pagingParams(defaultSort="_id", defaultSortDir=-1)
+    )
+    def list_trs_versions(self, limit, offset, sort):
+        cursor = TrsVersion().find(
+            {}, limit=limit, offset=offset, sort=sort, fields={"profile": False}
+        )
+        return {
+            "count": TrsVersion().collection.count_documents({}),
+            "versions": [
+                {key: doc[key] for key in ("version", "sha256", "created")}
+                for doc in cursor
+            ],
+        }
+
+    @access.public
     @autoDescribeRoute(
         Description("One recorded version of the TRS profile.")
         .notes(
             "Versions are immutable and numbered from 1; every value "
-            "sivacor.tro_profile has taken is one. 'sha256' covers the profile "
+            "sivacor.tro_profile has taken is one, and a TRO names the one it "
+            "declares as sivacor:trsVersion. 'sha256' covers the profile "
             "serialized as tro-utils signs a declaration (sorted keys, "
-            "two-space indent). Admin-only for now: the submission pipeline "
-            "reads its pinned version here."
+            "two-space indent) -- the TRO's sivacor:trsProfileSha256."
         )
         .param("version", "The version number.", dataType="integer", paramType="path")
         .errorResponse("No such version.", 404)
@@ -2352,7 +2399,7 @@ class SIVACOR(Resource):
         doc = TrsVersion().find_version(version)
         if doc is None:
             raise RestException(f"No TRS profile version {version}.", code=404)
-        return {key: doc[key] for key in ("version", "sha256", "created", "profile")}
+        return _trs_version_document(doc)
 
     # DATA_READ rather than the bare @access.user every other handler here uses,
     # and that is deliberate: sivacor-girderfs authenticates with a DATA_READ

@@ -182,9 +182,10 @@ def test_an_unset_the_environment_overrides_is_not_a_version(server, monkeypatch
 
 
 @pytest.mark.plugin("sivacor")
-def test_a_version_can_be_read_back(server, admin):
+def test_a_version_can_be_read_back_without_an_account(server):
+    """A verifier holding a TRO follows its sivacor:trsVersion here."""
     doc = TrsVersion().record(OURS)
-    resp = server.request(path=f"/sivacor/trs/{doc['version']}", user=admin)
+    resp = server.request(path=f"/sivacor/trs/{doc['version']}")
     assertStatusOk(resp)
     assert resp.json["profile"] == OURS
     assert resp.json["sha256"] == doc["sha256"]
@@ -192,14 +193,47 @@ def test_a_version_can_be_read_back(server, admin):
 
 
 @pytest.mark.plugin("sivacor")
-def test_a_missing_version_is_a_404(server, admin):
-    assertStatus(server.request(path="/sivacor/trs/999", user=admin), 404)
+def test_a_missing_version_is_a_404(server):
+    assertStatus(server.request(path="/sivacor/trs/999"), 404)
 
 
 @pytest.mark.plugin("sivacor")
-def test_versions_are_admin_only_for_now(server, user):
-    doc = TrsVersion().record(OURS)
-    assertStatus(server.request(path=f"/sivacor/trs/{doc['version']}", user=user), 403)
+def test_the_current_version_is_public(server):
+    """What a submission made now would declare, readable before submitting."""
+    for profile in (OURS, EDITED):
+        TrsVersion().record(profile)
+    resp = server.request(path="/sivacor/trs")
+    assertStatusOk(resp)
+    assert resp.json["version"] == 2
+    assert resp.json["profile"] == EDITED
+
+
+@pytest.mark.plugin("sivacor")
+def test_the_history_is_public_newest_first_and_without_profiles(server):
+    for profile in (OURS, EDITED, OURS):
+        TrsVersion().record(profile)
+    resp = server.request(path="/sivacor/trs/versions")
+    assertStatusOk(resp)
+    assert resp.json["count"] == 3
+    assert [row["version"] for row in resp.json["versions"]] == [3, 2, 1]
+    assert all(set(row) == {"version", "sha256", "created"} for row in resp.json["versions"])
+
+
+@pytest.mark.plugin("sivacor")
+def test_the_history_pages(server):
+    for profile in (OURS, EDITED, OURS):
+        TrsVersion().record(profile)
+    resp = server.request(path="/sivacor/trs/versions", params={"limit": 1, "offset": 1})
+    assertStatusOk(resp)
+    assert resp.json["count"] == 3
+    assert [row["version"] for row in resp.json["versions"]] == [2]
+
+
+@pytest.mark.plugin("sivacor")
+def test_the_operator_warnings_stay_admin_only(server, user):
+    """The profile is public; what is wrong with the deployment is not."""
+    assertStatus(server.request(path="/sivacor/tro_profile"), 401)
+    assertStatus(server.request(path="/sivacor/tro_profile", user=user), 403)
 
 
 # --- pinning a submission ----------------------------------------------------
