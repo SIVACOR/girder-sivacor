@@ -19,6 +19,7 @@ one that can be looked up later.
 """
 
 import logging
+import os
 from urllib.parse import urlparse
 
 from girder.models.setting import Setting
@@ -134,32 +135,62 @@ def set_profile(profile):
 
 
 def current_version():
-    """The version holding the profile in force, recording it if need be.
+    """Record the profile in force, if it is new, and return its version.
 
-    The setting events below normally record a version as the profile changes;
-    calling this where one is needed (plugin load, submit) also covers a
-    profile that reached the database some other way, and a default that a
-    release changed while the setting was never stored.
+    Called at plugin load, which covers a default that a release changed while
+    the setting was never stored. The setting events below cover every change
+    made through Girder. A value written straight into the database is not
+    seen until the next restart or save.
     """
     return TrsVersion().record(Setting().get(PluginSettings.TRO_PROFILE))
 
 
+def pinned_version():
+    """The version a new submission is pinned to: the latest one recorded.
+
+    Deliberately not :func:`current_version`. Recording here would race the
+    save handler: an admin saving Q between this read and the insert would
+    have Q recorded first and then the stale P on top of it, leaving the log
+    reading P, Q, P, Q for one change. Only an empty log -- a fresh database
+    whose plugin load has not recorded yet -- is filled in here.
+    """
+    return TrsVersion().latest() or current_version()
+
+
 def record_saved_profile(event):
-    """``model.setting.save.after``: record the profile as it is saved."""
+    """``model.setting.save.after``: record the profile now in force.
+
+    ``Setting().get`` rather than the value just written, because a
+    ``GIRDER_SETTING_SIVACOR_TRO_PROFILE`` environment variable overrides the
+    stored row: the written value never takes effect, so it is not a version.
+    """
     if event.info.get("key") == PluginSettings.TRO_PROFILE:
-        _record_quietly(event.info.get("value"))
+        _record_quietly(Setting().get(PluginSettings.TRO_PROFILE))
 
 
 def record_reset_profile(event):
-    """``model.setting.remove``: unsetting the profile reverts it to the default."""
-    if event.info.get("key") == PluginSettings.TRO_PROFILE:
-        _record_quietly(Setting().getDefault(PluginSettings.TRO_PROFILE))
+    """``model.setting.remove``: unsetting the profile reverts it to the default.
+
+    Fired before the row is deleted, so ``Setting().get`` would still return
+    it; the default is what will be in force -- unless the environment
+    overrides the setting, in which case nothing in force changes.
+    """
+    if event.info.get("key") != PluginSettings.TRO_PROFILE:
+        return
+    if _overridden_by_environment(PluginSettings.TRO_PROFILE):
+        return
+    _record_quietly(Setting().getDefault(PluginSettings.TRO_PROFILE))
+
+
+def _overridden_by_environment(key):
+    # The variable Setting._get consults ahead of the database.
+    return f"GIRDER_SETTING_{key.replace('.', '_').upper()}" in os.environ
 
 
 def _record_quietly(profile):
     # The setting is already written by now, so raising would only turn a
-    # successful save into a 500. current_version() records it at the next
-    # submit instead.
+    # successful save into a 500. The next save, or the next restart, records
+    # it instead.
     try:
         TrsVersion().record(profile)
     except Exception:

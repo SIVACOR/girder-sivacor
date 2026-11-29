@@ -669,10 +669,6 @@ def build_submission_chain(job, file, stages, secrets):
             str(job["_id"]),
             job.get("meta", {}).get("requested_memory_gb"),
             job.get("meta", {}).get("requested_disk_gb"),
-            # The TRS profile version pinned at submit time. Read off the job
-            # like the sizes above, so a chain the controller builds later
-            # still declares the profile in force when it was submitted.
-            job.get("meta", {}).get("trs_version"),
         ),
         f"Moving {file['name']} to submission collection",
     )
@@ -948,11 +944,12 @@ class SIVACOR(Resource):
             if image_name not in tags or tag not in tags.get(image_name, []):
                 raise ValidationException(f"Invalid image: {image_reference}")
 
-        # Pinned now, before anything is created: every TRO step of this
-        # submission declares this version, however the setting changes while
-        # it runs (TRACE issue #48). Read once per step, the setting could have
-        # one TRO describe two different systems.
-        trs = tro_profile.current_version()
+        # Pinned now, before anything is created, so the TRO declares the
+        # profile in force when the researcher submitted rather than whatever
+        # it is by the first TRO step -- under targeted assignment that can be
+        # well after, past the wait for an instance and the image pulls (TRACE
+        # issue #48). prepare_submission reads the pin back off the job.
+        trs = tro_profile.pinned_version()
         # A claim the TRS profile does not back fails the submission when its
         # run is recorded, after the analysis has run -- so it is refused here.
         # The profile is not made to declare it instead: that would have a
@@ -999,6 +996,9 @@ class SIVACOR(Resource):
                 # then be assigned as well -- that is two workers on one
                 # workspace. The controller assigns only what is marked here.
                 "awaiting_assignment": assigned,
+                # Not a chain argument: a worker still on an older image takes
+                # six, and would fail every new submission with a seventh.
+                # Read off the job instead, such a worker just ignores it.
                 "trs_version": trs["version"],
             }
         }

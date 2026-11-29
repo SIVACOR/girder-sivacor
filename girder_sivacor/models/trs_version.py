@@ -29,16 +29,18 @@ def canonical_bytes(profile):
 
 class TrsVersion(Model):
     def initialize(self):
+        # The version number is the _id, so two servers recording at once
+        # cannot both become version N: Mongo enforces _id uniqueness itself.
+        # A unique index on another field would not do, because Girder builds
+        # indexes best-effort -- a failure is logged at INFO and forgotten --
+        # and in the background, so it may not exist yet at the first insert.
         self.name = "sivacor_trs_version"
-        # Unique, because record() numbers a version as latest + 1: two servers
-        # recording at once must not both become version N.
-        self.ensureIndices([("version", {"unique": True})])
 
     def validate(self, doc):
         return doc
 
     def latest(self):
-        return self.findOne({}, sort=[("version", -1)])
+        return self.findOne({}, sort=[("_id", -1)])
 
     def record(self, profile):
         """Return the version holding ``profile``, recording it if it is new.
@@ -52,8 +54,11 @@ class TrsVersion(Model):
             latest = self.latest()
             if latest is not None and latest["sha256"] == digest:
                 return latest
+            number = latest["_id"] + 1 if latest else 1
             doc = {
-                "version": latest["version"] + 1 if latest else 1,
+                "_id": number,
+                # The same number, under a name that reads as what it is.
+                "version": number,
                 "sha256": digest,
                 "profile": profile,
                 "created": datetime.datetime.now(datetime.UTC),
@@ -69,4 +74,4 @@ class TrsVersion(Model):
                 continue
 
     def find_version(self, version):
-        return self.findOne({"version": version})
+        return self.findOne({"_id": version})

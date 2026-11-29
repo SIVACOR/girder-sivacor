@@ -470,12 +470,9 @@ def prepare_submission(
     job_id,
     requested_memory_gb=None,
     requested_disk_gb=None,
-    trs_version=None,
 ):
     # Both resource figures default so that a chain published by an older server
     # -- one already on the broker when this worker was upgraded -- still runs.
-    # trs_version defaults for the same reason; such a chain falls back to the
-    # profile setting in _run_tro, as every chain did before versions existed.
     # They are carried as arguments rather than read off the job because
     # build_execution_record must not read the job at all; see its docstring.
     #
@@ -517,6 +514,11 @@ def prepare_submission(
     }
     try:
         submission_folder = _create_submission_folder(api, userId)
+        # The TRS profile version submit_job pinned. Read off the job, not taken
+        # as an argument, so the chain's signature stays one an older worker
+        # accepts. None for a job submitted before versions existed, which
+        # _run_tro answers with the setting, as every chain did before.
+        trs_version = api.job(job_id).get("meta", {}).get("trs_version")
         # Move file to the submission directory
         fobj = api.file(fileId)
         telemetry["telemetry_package_bytes"] = fobj.get("size")
@@ -544,6 +546,9 @@ def prepare_submission(
                 # volume should export no disk_gb at all rather than an explicit
                 # null a re-import would have to interpret.
                 "requested_disk_gb": requested_disk_gb,
+                # Outlives the job, which retention deletes first. (None removes
+                # the key, as above.)
+                "trs_version": trs_version,
             },
         )
         report(api, job_id, f"New submission: '{submission_folder['name']}' created.")
@@ -1010,11 +1015,14 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
     # ship the TRS signing credential to every remote worker, 4 + 2N times per
     # submission, for nothing.
     #
-    # The profile is the version pinned at submit time, not the setting: read
-    # per step, an edit mid-run would have one TRO describe two systems. Only a
-    # chain published before versions existed carries none.
+    # tro-utils reads the profile only when it creates the declaration, i.e. on
+    # the first TRO step -- after that the TRS block is fixed in the file -- so
+    # it is fetched only then.
+    starts_declaration = submission.get("troId") is None
     pinned = submission.get("trs_version")
-    setting_keys = [PluginSettings.TRO_PROFILE] if pinned is None else []
+    setting_keys = (
+        [PluginSettings.TRO_PROFILE] if starts_declaration and pinned is None else []
+    )
     if action == "sign":
         setting_keys += [
             PluginSettings.TRO_GPG_FINGERPRINT,
@@ -1029,13 +1037,9 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
         api.download_file(tro_obj["_id"], tro_file)
 
     with tempfile.NamedTemporaryFile(delete=True) as profile:
-        if pinned is None:
-            trs_profile = settings[PluginSettings.TRO_PROFILE]
-        else:
-            trs_profile = api.trs_version(pinned)["profile"]
-        trs_profile["sivacor:stackVersion"] = version("girder_sivacor")
-        profile.write(json.dumps(trs_profile).encode())
-        profile.seek(0)
+        if starts_declaration:
+            profile.write(json.dumps(_trs_profile(api, pinned, settings)).encode())
+            profile.seek(0)
         tro = TRO(
             filepath=tro_file,
             # Both None for every non-signing action. trs_signature() raises a
@@ -1043,7 +1047,7 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
             # fails loudly rather than silently producing an unsigned TRO.
             gpg_fingerprint=settings.get(PluginSettings.TRO_GPG_FINGERPRINT),
             gpg_passphrase=settings.get(PluginSettings.TRO_GPG_PASSPHRASE),
-            profile=profile.name,
+            profile=profile.name if starts_declaration else None,
             extra_context={"sivacor": "https://vocabulary.sivacor.org/0.1/"},
             tro_creator="SIVACOR/tro_utils",
             tro_name=submission_folder["name"],
@@ -1133,6 +1137,26 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
     api.set_folder_metadata(folder_id, meta)
 
     return submission
+
+
+def _trs_profile(api, pinned, settings):
+    """The TRS block a new declaration starts from.
+
+    For a pinned submission, the version's profile plus the version number and
+    digest, so a verifier holding only the TRO can find the version it
+    declares: the job and folder that also carry the pin are deleted with the
+    submission. The digest covers the profile *without* the ``sivacor:`` keys
+    added here.
+    """
+    if pinned is None:
+        trs_profile = settings[PluginSettings.TRO_PROFILE]
+    else:
+        trs = api.trs_version(pinned)
+        trs_profile = trs["profile"]
+        trs_profile["sivacor:trsVersion"] = trs["version"]
+        trs_profile["sivacor:trsProfileSha256"] = trs["sha256"]
+    trs_profile["sivacor:stackVersion"] = version("girder_sivacor")
+    return trs_profile
 
 
 @app.task(queue=DISPATCH_QUEUE, bind=True)
