@@ -74,6 +74,10 @@ class GirderApi:
         """Fetch several system settings in one round trip."""
         return self.client.get("system/setting", parameters={"list": json.dumps(keys)})
 
+    def trs_version(self, version):
+        """One recorded version of the TRS profile, as pinned on a submission."""
+        return self.client.get(f"sivacor/trs/{version}")
+
     def public_settings(self):
         """The settings Girder and SIVACOR expose to anyone, admin or not."""
         return self.client.get("system/public_settings")

@@ -470,9 +470,12 @@ def prepare_submission(
     job_id,
     requested_memory_gb=None,
     requested_disk_gb=None,
+    trs_version=None,
 ):
     # Both resource figures default so that a chain published by an older server
     # -- one already on the broker when this worker was upgraded -- still runs.
+    # trs_version defaults for the same reason; such a chain falls back to the
+    # profile setting in _run_tro, as every chain did before versions existed.
     # They are carried as arguments rather than read off the job because
     # build_execution_record must not read the job at all; see its docstring.
     #
@@ -551,6 +554,7 @@ def prepare_submission(
             "stages": stages,
             "queue": queue,
             "support_email": _support_email(api),
+            "trs_version": trs_version,
             **telemetry,
         }
     except Exception as exc:
@@ -1005,13 +1009,18 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
     # passphrase, and no keyring at all. Asking for them unconditionally would
     # ship the TRS signing credential to every remote worker, 4 + 2N times per
     # submission, for nothing.
-    setting_keys = [PluginSettings.TRO_PROFILE]
+    #
+    # The profile is the version pinned at submit time, not the setting: read
+    # per step, an edit mid-run would have one TRO describe two systems. Only a
+    # chain published before versions existed carries none.
+    pinned = submission.get("trs_version")
+    setting_keys = [PluginSettings.TRO_PROFILE] if pinned is None else []
     if action == "sign":
         setting_keys += [
             PluginSettings.TRO_GPG_FINGERPRINT,
             PluginSettings.TRO_GPG_PASSPHRASE,
         ]
-    settings = api.settings(setting_keys)
+    settings = api.settings(setting_keys) if setting_keys else {}
 
     tro_file = f"/tmp/tro-{submission['job_id']}.jsonld"
     tro_obj = None
@@ -1020,7 +1029,10 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
         api.download_file(tro_obj["_id"], tro_file)
 
     with tempfile.NamedTemporaryFile(delete=True) as profile:
-        trs_profile = settings[PluginSettings.TRO_PROFILE]
+        if pinned is None:
+            trs_profile = settings[PluginSettings.TRO_PROFILE]
+        else:
+            trs_profile = api.trs_version(pinned)["profile"]
         trs_profile["sivacor:stackVersion"] = version("girder_sivacor")
         profile.write(json.dumps(trs_profile).encode())
         profile.seek(0)

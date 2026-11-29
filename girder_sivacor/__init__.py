@@ -33,7 +33,13 @@ from .notifications import (
 )
 from .rest import SIVACOR, get_submission_child_jobs
 from .settings import PluginSettings, support_email
-from .tro_profile import missing_capabilities, warn_if_misconfigured
+from .tro_profile import (
+    current_version,
+    missing_capabilities,
+    record_reset_profile,
+    record_saved_profile,
+    warn_if_misconfigured,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -533,6 +539,11 @@ class SIVACORPlugin(GirderPlugin):
         logger.warning(f"Adding {template_dir} as template directory")
         mail_utils.addTemplateDirectory(template_dir)
         warn_if_misconfigured()
+        events.bind("model.setting.save.after", "sivacor.trs", record_saved_profile)
+        events.bind("model.setting.remove", "sivacor.trs", record_reset_profile)
+        # Recorded at load too, so a deployment that never stored the setting
+        # still has its profile as a version before the first submission.
+        current_version()
         registerPluginStaticContent(
             plugin="sivacor",
             css=["/style.css"],

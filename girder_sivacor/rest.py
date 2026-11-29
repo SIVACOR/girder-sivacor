@@ -27,6 +27,7 @@ from girder_plugin_worker.utils import getWorkerApiUrl
 from . import alerts, chain, image_tags, tro_profile, usage
 from .errors import FailureCode
 from .models.execution_record import ExecutionRecord
+from .models.trs_version import TrsVersion
 from .settings import PluginSettings, support_email
 from .statuses import CANCELING, DELETABLE, FAILED
 from .telemetry import safe_step, sanitize_failure, sanitize_record
@@ -668,6 +669,10 @@ def build_submission_chain(job, file, stages, secrets):
             str(job["_id"]),
             job.get("meta", {}).get("requested_memory_gb"),
             job.get("meta", {}).get("requested_disk_gb"),
+            # The TRS profile version pinned at submit time. Read off the job
+            # like the sizes above, so a chain the controller builds later
+            # still declares the profile in force when it was submitted.
+            job.get("meta", {}).get("trs_version"),
         ),
         f"Moving {file['name']} to submission collection",
     )
@@ -851,6 +856,7 @@ class SIVACOR(Resource):
         self.route("GET", ("image_catalog",), self.get_image_catalog)
         self.route("GET", ("tro_profile",), self.get_tro_profile)
         self.route("PUT", ("tro_profile",), self.set_tro_profile)
+        self.route("GET", ("trs", ":version"), self.get_trs_version)
         self.route("GET", ("worker_sizes",), self.get_worker_sizes)
         self.route("GET", ("volume_quota",), self.get_volume_quota)
         self.route("GET", ("volume_usage",), self.get_volume_usage)
@@ -942,13 +948,16 @@ class SIVACOR(Resource):
             if image_name not in tags or tag not in tags.get(image_name, []):
                 raise ValidationException(f"Invalid image: {image_reference}")
 
+        # Pinned now, before anything is created: every TRO step of this
+        # submission declares this version, however the setting changes while
+        # it runs (TRACE issue #48). Read once per step, the setting could have
+        # one TRO describe two different systems.
+        trs = tro_profile.current_version()
         # A claim the TRS profile does not back fails the submission when its
         # run is recorded, after the analysis has run -- so it is refused here.
         # The profile is not made to declare it instead: that would have a
         # deployment that cannot enforce it say that it can, in every TRO.
-        undeclared = tro_profile.undeclared_requests(
-            Setting().get(PluginSettings.TRO_PROFILE) or {}
-        )
+        undeclared = tro_profile.undeclared_requests(trs["profile"] or {})
         for stage in stages:
             for field, capability in undeclared.items():
                 if stage.get(field, False):
@@ -990,6 +999,7 @@ class SIVACOR(Resource):
                 # then be assigned as well -- that is two workers on one
                 # workspace. The controller assigns only what is marked here.
                 "awaiting_assignment": assigned,
+                "trs_version": trs["version"],
             }
         }
         if assigned:
@@ -2324,6 +2334,25 @@ class SIVACOR(Resource):
     def set_tro_profile(self, profile):
         tro_profile.set_profile(profile)
         return tro_profile.status()
+
+    @access.admin
+    @autoDescribeRoute(
+        Description("One recorded version of the TRS profile.")
+        .notes(
+            "Versions are immutable and numbered from 1; every value "
+            "sivacor.tro_profile has taken is one. 'sha256' covers the profile "
+            "serialized as tro-utils signs a declaration (sorted keys, "
+            "two-space indent). Admin-only for now: the submission pipeline "
+            "reads its pinned version here."
+        )
+        .param("version", "The version number.", dataType="integer", paramType="path")
+        .errorResponse("No such version.", 404)
+    )
+    def get_trs_version(self, version):
+        doc = TrsVersion().find_version(version)
+        if doc is None:
+            raise RestException(f"No TRS profile version {version}.", code=404)
+        return {key: doc[key] for key in ("version", "sha256", "created", "profile")}
 
     # DATA_READ rather than the bare @access.user every other handler here uses,
     # and that is deliberate: sivacor-girderfs authenticates with a DATA_READ

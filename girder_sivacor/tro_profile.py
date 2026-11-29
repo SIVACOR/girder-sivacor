@@ -11,6 +11,11 @@ there and in the log at startup.
 host -- rather than by comparing against today's default. Copies of older
 defaults are stored on real deployments (production's own among them), and
 they are the ones most likely to be signing as SIVACOR unnoticed.
+
+Every value the setting takes is also recorded as an immutable, numbered
+version (:mod:`girder_sivacor.models.trs_version`), and a submission is pinned
+to the version current when it was submitted, so the profile a TRO declares is
+one that can be looked up later.
 """
 
 import logging
@@ -20,6 +25,7 @@ from girder.models.setting import Setting
 from girder.settings import SettingKey
 from tro_utils import TROVCapability
 
+from .models.trs_version import TrsVersion
 from .settings import CLAIMED_ON_REQUEST, REQUIRED_CAPABILITIES, PluginSettings
 
 logger = logging.getLogger(__name__)
@@ -125,3 +131,36 @@ def status():
 
 def set_profile(profile):
     Setting().set(PluginSettings.TRO_PROFILE, profile)
+
+
+def current_version():
+    """The version holding the profile in force, recording it if need be.
+
+    The setting events below normally record a version as the profile changes;
+    calling this where one is needed (plugin load, submit) also covers a
+    profile that reached the database some other way, and a default that a
+    release changed while the setting was never stored.
+    """
+    return TrsVersion().record(Setting().get(PluginSettings.TRO_PROFILE))
+
+
+def record_saved_profile(event):
+    """``model.setting.save.after``: record the profile as it is saved."""
+    if event.info.get("key") == PluginSettings.TRO_PROFILE:
+        _record_quietly(event.info.get("value"))
+
+
+def record_reset_profile(event):
+    """``model.setting.remove``: unsetting the profile reverts it to the default."""
+    if event.info.get("key") == PluginSettings.TRO_PROFILE:
+        _record_quietly(Setting().getDefault(PluginSettings.TRO_PROFILE))
+
+
+def _record_quietly(profile):
+    # The setting is already written by now, so raising would only turn a
+    # successful save into a 500. current_version() records it at the next
+    # submit instead.
+    try:
+        TrsVersion().record(profile)
+    except Exception:
+        logger.exception("Could not record a new TRS profile version")
