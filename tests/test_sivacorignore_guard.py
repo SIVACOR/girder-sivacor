@@ -630,7 +630,8 @@ TREE = [
     b"foo.bak/inner.txt", b"lib/foo/bar.txt", b"x/foo/y/z.txt", b"sp ace.txt",
     b"trail ", b"#hash", b"!bang", b"caf\xe9.csv", b"caf\xc3\xa9.csv", b"a[b].txt",
     b"q1.txt", b"tab\t", b"__pycache__/m.pyc", b"src/__pycache__/n.pyc",
-    b"notes.tmp", b".DS_Store", b"deep/a/b/c/d.txt", b"Upper.TXT", b"-dash",
+    b"notes.tmp", b".DS_Store", b"__MACOSX/._main.R", b"a/__MACOSX/._y.do",
+    b"deep/a/b/c/d.txt", b"Upper.TXT", b"-dash",
     b"]bracket", b"a/b2", b"xreadme.md", b"a/bc.csv", b"data/raw/mysecret.csv",
     b"lib/xfoo",
 ]  # fmt: skip
