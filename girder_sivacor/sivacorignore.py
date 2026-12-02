@@ -35,6 +35,7 @@ DEFAULT_PATTERNS = [
     ".vscode/",
     "*.swp",
     ".DS_Store",  # macOS noise
+    "__MACOSX/",  # macOS noise
     "Thumbs.db",  # Windows noise
     # Common Research/Data temporary files
     "*.tmp",
