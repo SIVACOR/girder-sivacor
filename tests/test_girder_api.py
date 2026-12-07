@@ -3,7 +3,7 @@
 from unittest import mock
 
 import pytest
-from girder_client import HttpError
+from girder_client import GirderClient, HttpError
 
 from girder_sivacor.worker_plugin.girder_api import GirderApi
 
@@ -83,3 +83,26 @@ def test_find_or_create_collection_does_not_swallow_other_errors():
     with pytest.raises(HttpError) as exc_info:
         api.find_or_create_collection("Submissions")
     assert exc_info.value.status == 403
+
+
+def _specced_api():
+    """A GirderApi whose girder-client stub has the real method signatures.
+
+    A plain MagicMock accepts any keyword, which is how ``put(headers=...)``
+    -- a keyword girder-client's ``put`` does not take -- passed every test
+    while failing every real call.
+    """
+    api = GirderApi.__new__(GirderApi)
+    api.client = mock.create_autospec(GirderClient, instance=True)
+    return api
+
+
+def test_record_failure_sends_the_record_as_a_json_body():
+    api = _specced_api()
+    failure = {"type": "builtins.RuntimeError", "frames": ["a", "b"]}
+
+    api.record_failure("6acfd0ac81e3e6792c37096f", failure)
+
+    api.client.put.assert_called_once_with(
+        "sivacor/failure/6acfd0ac81e3e6792c37096f", json=failure
+    )
