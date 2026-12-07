@@ -184,12 +184,14 @@ class GirderApi:
         Sent as a body rather than as parameters because ``frames`` is a list
         and a query string serialises one by iterating it, which is the same
         trap ``build_submission_chain`` documents for ``kwargs``.
+
+        ``json=``, not :meth:`record_execution`'s ``data=`` plus a header:
+        girder-client's ``post`` takes ``headers`` but its ``put`` does not.
+        The TypeError that raised was swallowed by the caller's best-effort
+        ``except``, so until this was fixed no worker-side traceback ever
+        reached this field.
         """
-        return self.client.put(
-            f"sivacor/failure/{job_id}",
-            data=json.dumps(failure),
-            headers={"Content-Type": "application/json"},
-        )
+        return self.client.put(f"sivacor/failure/{job_id}", json=failure)
 
     # -- collections, groups and access -----------------------------------
 
