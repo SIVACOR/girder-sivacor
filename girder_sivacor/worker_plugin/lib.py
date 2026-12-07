@@ -990,6 +990,16 @@ def recorded_environment(environment, user_env) -> dict:
     }
 
 
+def secrets_to_mask(user_env) -> list[str]:
+    """The secret values to replace with :data:`MASK` in the run's logs.
+
+    Never "": replacing it would put a mask between every character of every
+    line. submit_job refuses an empty secret, but a submission queued before
+    it did can still arrive with one.
+    """
+    return [secret for secret in user_env.values() if secret]
+
+
 def stata_error(log_content: str) -> str | None:
     # if any of the lines contains r([0-9]+); return True
     regex = r"r\(\d+\);"
@@ -2485,7 +2495,7 @@ def recorded_run(api, submission, stage, env_vars):
             env_vars["encrypted_secrets"], env_vars["wrapped_job_key"]
         )
     }
-    known_secrets = list(user_env.values())
+    known_secrets = secrets_to_mask(user_env)
 
     def logging_worker(log_queue, container):
         for line in container.logs(stream=True):

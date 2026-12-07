@@ -781,13 +781,20 @@ stage_schema = {
             },
             "minItems": 1,
         },
+        # Each becomes a variable in the analysis container, so a bad one has
+        # to be refused here, before a worker boots and pulls an image only to
+        # fail at container create. Docker refuses an empty name ("invalid
+        # environment variable: =", 2026-12-07) but quietly accepts "A=B",
+        # setting A to "B=value". A shell-style name rules out both. An empty
+        # value is refused too: the worker masks every secret in the logs,
+        # and masking "" would mask between every character.
         "env_secrets": {
             "type": "array",
             "items": {
                 "type": "object",
                 "properties": {
-                    "key": {"type": "string"},
-                    "value": {"type": "string"},
+                    "key": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+                    "value": {"type": "string", "minLength": 1},
                 },
                 "required": ["key", "value"],
                 "additionalProperties": False,
