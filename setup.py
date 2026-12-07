@@ -41,7 +41,7 @@ requirements = [
     #   by a compact or absolute IRI; it also reads schema:url when deriving a
     #   missing TRS @id, and describes the TRS with schema.org properties,
     #   which is the vocabulary our profile now uses.
-    "tro-utils>=0.5.1",
+    "tro-utils>=0.5.5",
 ]
 
 setup(
