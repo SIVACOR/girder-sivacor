@@ -46,7 +46,7 @@ requirements = [
     #   loads a declaration, the manager's sign_tro included: 0.5.x reads one
     #   hash per artifact and re-saving drops the rest, inside a TRO it then
     #   signs.
-    "tro-utils>=0.6.0",
+    "tro-utils>=0.6.1",
 ]
 
 setup(

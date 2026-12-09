@@ -13,6 +13,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import zipfile
 
 import pytest
@@ -45,18 +46,6 @@ def _run(server, user, submission_collection, fobj, tmp_path):
     replpack = tmp_path / "replpack.zip"
     replpack.write_bytes(_read(meta["replpack_file_id"]))
     return job, meta, declaration, replpack
-
-
-def _extracted(archive, tmp_path):
-    """The upload as a directory, which is what create_workspace made of it.
-
-    Not the zip itself: tro-utils 0.6.0 hashes a zip's directory entries as if
-    they were empty files, so any archive with them fails verify-package.
-    """
-    target = tmp_path / "upload"
-    with zipfile.ZipFile(archive) as zf:
-        zf.extractall(target)
-    return str(target)
 
 
 def _hashes(graph):
@@ -121,10 +110,7 @@ def test_an_unpruned_submission_is_keyed_and_publicly_verifiable(
     # And with the key, the researcher can check what they uploaded.
     upload = os.path.join(os.path.dirname(__file__), "data", "with_space_R.zip")
     initial = tro.check_replication_package(
-        "arrangement/0",
-        _extracted(upload, tmp_path),
-        hmac_key=key,
-        key_id=str(job["_id"]),
+        "arrangement/0", upload, hmac_key=key, key_id=str(job["_id"])
     )
     assert initial.is_valid, initial
 
@@ -148,9 +134,10 @@ def test_pruned_restricted_data_has_no_plain_hash_in_the_declaration(
             dst.writestr(info, src.read(info))
         dst.writestr("folder with space/restricted.csv", RESTRICTED)
         dst.writestr("folder with space/.sivacorignore", "restricted.csv\n")
-    upload = _extracted(archive, tmp_path)
-    # Uploaded under its absolute path as its name, which create_workspace then
-    # downloads to -- and removes. Hence extracting it first.
+    # A copy, because the upload is named by its absolute path, which
+    # create_workspace then downloads to -- and removes.
+    upload = str(tmp_path / "upload.zip")
+    shutil.copy(archive, upload)
     fobj = upload_test_file(uploads_folder, user, str(archive))
     job, meta, declaration, replpack = _run(
         server, user, submission_collection, fobj, tmp_path
