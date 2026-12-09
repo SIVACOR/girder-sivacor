@@ -186,9 +186,11 @@ def test_a_setup_stage_installs_what_the_isolated_analysis_then_uses(
     performances = listify(root.get("trov:hasPerformance"))
 
     # Two stages, two performances -- and both are workflow executions. Neither
-    # is a phase of the other.
-    assert len(performances) == 2
-    setup, analysis = performances
+    # is a phase of the other. The pruning step follows them, recorded even
+    # when it removed nothing.
+    assert len(performances) == 3
+    setup, analysis, prune = performances
+    assert prune["rdfs:comment"] == "SIVACOR Workspace pruning step (0 files removed)"
     assert "workflow execution (setup.jl)" in setup["rdfs:comment"]
     assert "workflow execution (main.jl)" in analysis["rdfs:comment"]
 
@@ -251,7 +253,12 @@ def test_a_lone_julia_stage_runs_exactly_once(
     resp = get_submission_folder(server, user, job["_id"], submission_collection)
     metadata = resp.json[0]["meta"]
     tro = json.loads(read(File().load(metadata["tro_file_id"], force=True)))
-    assert len(listify(tro["@graph"][0].get("trov:hasPerformance"))) == 1
+    # One for the stage, one for the pruning step that always follows it.
+    performances = listify(tro["@graph"][0].get("trov:hasPerformance"))
+    assert [p["rdfs:comment"] for p in performances] == [
+        "SIVACOR workflow execution (main.jl) step 1",
+        "SIVACOR Workspace pruning step (0 files removed)",
+    ]
 
     stdout = read(File().load(metadata["stdout_file_id"], force=True))
     assert "no dependencies here" in stdout

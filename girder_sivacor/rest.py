@@ -702,12 +702,16 @@ def build_submission_chain(job, file, stages, secrets):
             "Record user workflow TRP",
         )
     workflow |= step(prune_workspace.s(), "Prune Workspace")
+    # Recorded even when pruning removed nothing: the final arrangement is the
+    # only one hashed with plain sha256 as well as the submission's HMAC key,
+    # so it is what lets anyone verify the published package. The prune TRP's
+    # comment says how many files went, zero included.
     workflow |= step(
-        run_tro.s("add_arrangement", len(stages) + 1, "is_pruned"),
+        run_tro.s("add_arrangement", len(stages) + 1, None),
         "Record final pruned arrangement",
     )
     workflow |= step(
-        run_tro.s("prune_performance", len(stages), "is_pruned"),
+        run_tro.s("prune_performance", len(stages), None),
         "Record workspace prune TRP",
     )
     # Signing runs on the manager, not on the worker holding the workspace --
