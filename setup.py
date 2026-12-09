@@ -26,7 +26,7 @@ requirements = [
     "pylibacl",
     "py-cpuinfo",
     "randomname",
-    # >=0.5.1 is load-bearing, not cosmetic. Each release fixed something this
+    # The floor is load-bearing, not cosmetic. Each release fixed something this
     # plugin depends on:
     #   0.4.6 made tro-utils touch the GPG keyring only when signing, which is
     #   what lets non-signing hosts run without key material. Against 0.4.5 a
@@ -41,7 +41,12 @@ requirements = [
     #   by a compact or absolute IRI; it also reads schema:url when deriving a
     #   missing TRS @id, and describes the TRS with schema.org properties,
     #   which is the vocabulary our profile now uses.
-    "tro-utils>=0.5.5",
+    #   0.6.0 hashes an arrangement with several algorithms, hmac-sha256 among
+    #   them, which every arrangement now uses. It must be on *every* host that
+    #   loads a declaration, the manager's sign_tro included: 0.5.x reads one
+    #   hash per artifact and re-saving drops the rest, inside a TRO it then
+    #   signs.
+    "tro-utils>=0.6.0",
 ]
 
 setup(

@@ -1,11 +1,13 @@
 import datetime
 import errno
 import hashlib
+import io
 import json
 import logging
 import os
 import pathlib
 import posixpath
+import secrets
 import shutil
 import stat
 import tarfile
@@ -24,6 +26,7 @@ from girder.constants import AccessType
 from girder_client import HttpError
 from girder_worker.app import app
 from girder_worker.utils import JobStatus
+from tro_utils.models.hashing import Hasher
 from tro_utils.tro_utils import TRO
 
 from .. import sivacorignore
@@ -980,10 +983,69 @@ def fetch_images(task, api, submission):
     return submission
 
 
-def skip_condition(condition, submission):
-    if condition == "is_pruned":
-        return not submission.get("pruned", False)
-    return False
+#: The keyed algorithm every arrangement is hashed with, and the plain one the
+#: final arrangement adds. See :func:`_hasher`.
+KEYED_ALGORITHM = "hmac-sha256"
+PLAIN_ALGORITHM = "sha256"
+
+
+def _create_hmac_key(api, submission):
+    """Make this submission's HMAC key and store it beside its declaration.
+
+    256 random bits, written as 64 hex characters with **no** trailing
+    newline: tro-utils keys with a key file's bytes as they are, so this is
+    what makes ``--hmac-key-file`` and ``--hmac-key "$(cat ...)"`` agree.
+
+    The key lives in the submission folder, not on the submission dict. That
+    dict travels through the broker and is recorded as ``args`` on every chain
+    job in Mongo; a Girder file has the access of the folder holding it, which
+    is already the access of the researcher's (possibly restricted) upload, and
+    it goes when the submission does. Only the file id rides the chain, and its
+    presence is what tells later steps to hash with the key.
+    """
+    key = secrets.token_hex(32).encode()
+    fobj = api.upload_bytes(
+        submission["folder_id"],
+        key,
+        f"tro-{submission['job_id']}.hmac.key",
+        mime_type="text/plain",
+        item_type="tro_hmac_key",
+    )
+    submission["hmac_key_file_id"] = str(fobj["_id"])
+    api.set_folder_metadata(
+        submission["folder_id"], {"hmac_key_file_id": submission["hmac_key_file_id"]}
+    )
+
+
+def _hasher(api, submission, final):
+    """The hashes an arrangement records, or ``None`` for plain sha256.
+
+    Every arrangement is hashed with ``hmac-sha256`` only, so a file present
+    in the workspace at some point -- restricted data, before ``.sivacorignore``
+    removes it -- is never recorded under a hash anyone can recompute without
+    the key. Low-entropy data could otherwise be recovered from its sha256 by
+    guessing. The final arrangement, taken after pruning, adds ``sha256``, so
+    the published package can be verified by anyone; a file that survives
+    unchanged to the end therefore carries both hashes in every arrangement it
+    appears in, since hashes belong to the artifact, not the arrangement.
+
+    The key id is the job id, already the declaration's file name. A chain
+    whose first arrangement predates keyed hashing has no key, and stays on
+    sha256: tro-utils refuses an arrangement that shares no algorithm with
+    the artifacts already recorded.
+    """
+    if not (file_id := submission.get("hmac_key_file_id")):
+        return None
+    key = io.BytesIO()
+    api.download_file(file_id, key)
+    algorithms = (KEYED_ALGORITHM, PLAIN_ALGORITHM) if final else (KEYED_ALGORITHM,)
+    return Hasher(
+        algorithms=algorithms, hmac_key=key.getvalue(), key_id=submission["job_id"]
+    )
+
+
+def _plural(count, noun):
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
 def _run_tro(task, api, submission, action, inumber, condition, stage_index=None):
@@ -999,12 +1061,11 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
         submission["job_id"],
         f"Running TRO utilities in the workspace. ({action})",
     )
-    if skip_condition(condition, submission):
-        logger.info(
-            f"Skipping TRO action '{action}' for submission {submission['folder_id']} "
-            f"due to condition '{condition}'."
-        )
-        return submission
+    # ``condition`` is no longer read. Its one value, "is_pruned", skipped the
+    # final arrangement when pruning removed nothing -- which, with keyed
+    # hashing, would leave the published package hashed only with a key the
+    # public does not have. Chains published by an older server still pass
+    # it, so the parameter stays and is ignored.
 
     folder_id = submission["folder_id"]
     submission_folder = api.folder(folder_id)
@@ -1058,11 +1119,27 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
     project_dir = get_project_dir(submission)
     if action == "add_arrangement":
         arrangements = tro.list_arrangements()
+        # After pruning, the last arrangement of every chain. Recognised by its
+        # number rather than a new argument so a chain an older server
+        # published is labelled the same way.
+        final = stage_index is None and inumber == len(submission.get("stages", [])) + 1
         if not arrangements:
+            # The first TRO step, so the key is made here: nothing has been
+            # hashed yet, and a chain that dies before this point needs none.
+            _create_hmac_key(api, submission)
             tro.add_arrangement(
                 project_dir,
                 comment="Before executing workflow",
                 ignore_dirs=IGNORE_DIRS,
+                hasher=_hasher(api, submission, final=False),
+            )
+        elif final:
+            tro.add_arrangement(
+                project_dir,
+                comment="After pruning workspace",
+                ignore_dirs=IGNORE_DIRS,
+                resolve_symlinks=False,
+                hasher=_hasher(api, submission, final=True),
             )
         else:
             # The step number is the STAGE, passed explicitly rather than read
@@ -1077,14 +1154,23 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
                 comment=f"After executing workflow step {step}",
                 ignore_dirs=IGNORE_DIRS,
                 resolve_symlinks=False,
+                hasher=_hasher(api, submission, final=False),
             )
     elif action == "prune_performance":
         runs = submission.get("runs", [])
         run = runs[-1] if runs else {}
+        # Counted from the two arrangements the performance links, so the
+        # comment cannot disagree with what the declaration records -- including
+        # when nothing was removed, which is now recorded rather than skipped.
+        removed = set(tro.get_arrangement_path_hash_map(f"arrangement/{inumber}"))
+        removed -= set(tro.get_arrangement_path_hash_map(f"arrangement/{inumber + 1}"))
         tro.add_performance(
             _run_instant(run["run_start_time"]),
             _run_instant(run["run_end_time"]),
-            comment="SIVACOR Workspace pruning step",
+            comment=(
+                "SIVACOR Workspace pruning step "
+                f"({_plural(len(removed), 'file')} removed)"
+            ),
             accessed_arrangement=(f"arrangement/{inumber}", "/workspace"),
             modified_arrangement=(f"arrangement/{inumber + 1}", "/workspace"),
             attrs=run.get("run_attrs", []),
@@ -1314,7 +1400,6 @@ def prune_workspace(task, api, submission):
             "Pruned the following paths from the workspace:\n - "
             + "\n - ".join(removed_paths)
         )
-    submission["pruned"] = len(removed_paths) > 0
     submission["runs"].append(
         {
             "run_start_time": start_time.isoformat(),
