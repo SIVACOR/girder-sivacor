@@ -1154,7 +1154,11 @@ def _infer_run_command(submission, stage):
     if is_r(image_name):
         entrypoint = ["/usr/local/bin/R", "--no-save", "--no-restore", "-f"]
     elif is_stata(image_name):
-        entrypoint = ["/usr/local/stata/stata-mp", "-b", "do"]
+        # -q drops the startup banner, which names the licensee and the
+        # license serial number. In batch mode the banner opens the .log that
+        # lands in the workspace, so without -q it would be hashed into the
+        # TRO and shipped in the archive, where no later redaction can reach it.
+        entrypoint = ["/usr/local/stata/stata-mp", "-q", "-b", "do"]
     elif is_matlab(image_name):
         entrypoint = ["/usr/local/bin/matlab", "-batch"]
         home_dir = "/home/matlab"
