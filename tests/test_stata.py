@@ -78,7 +78,12 @@ def test_simple_run(
     stdout = File().load(submission_folder["meta"]["stdout_file_id"], force=True)
     with File().open(stdout) as f:
         stdout_content = f.read()
-    assert "StataNow 18.5" in stdout_content.decode("utf-8")
+    stdout_content = stdout_content.decode("utf-8")
+    assert "(1978 automobile data)" in stdout_content
+    # Stata runs with -q: the banner, with the licensee and serial number,
+    # must not reach the job log or the archived .log.
+    assert "Serial number" not in stdout_content
+    assert "Licensed to" not in stdout_content
 
 
 @pytest.mark.plugin("sivacor")

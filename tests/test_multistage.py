@@ -143,6 +143,5 @@ def test_multistage_run(
     with File().open(stdout) as f:
         stdout_content = f.read()
     stdout_content = stdout_content.decode("utf-8")
-    assert "StataNow 18.5" in stdout_content
     assert "Stage 1 Output" in stdout_content
     assert "Stage 2 Output" in stdout_content
