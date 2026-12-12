@@ -7,7 +7,11 @@ import '../stylesheets/telemetry.styl';
 const View = girder.views.View;
 const { restRequest, cancelRestRequests } = girder.rest;
 
-const PAGE_SIZE = 50;
+const PAGE_SIZE = 25;
+// Breakdowns that grow with the data (one row per image tag, one per day) are
+// cut to this many rows until expanded, so they do not push the records table
+// off the screen.
+const BREAKDOWN_LIMIT = 10;
 
 /** Every interpolated value goes through this. */
 function escapeHtml(value) {
@@ -68,7 +72,12 @@ function statTile(label, value, modifier) {
         </div>`;
 }
 
-function breakdownTable(title, emptyText, rows, columns) {
+/**
+ * `collapsible`, when given, is `{key, expanded}`: the table shows the first
+ * BREAKDOWN_LIMIT rows (so `rows` must already be in the order worth keeping)
+ * plus a toggle carrying `key`, which the view uses to remember the choice.
+ */
+function breakdownTable(title, emptyText, rows, columns, collapsible) {
     if (!rows || !rows.length) {
         return `
             <div class="g-sivacor-panel">
@@ -77,13 +86,23 @@ function breakdownTable(title, emptyText, rows, columns) {
             </div>`;
     }
     const head = columns.map((column) => `<th>${escapeHtml(column.label)}</th>`).join('');
-    const body = rows
+    const truncatable = collapsible && rows.length > BREAKDOWN_LIMIT;
+    const shown = truncatable && !collapsible.expanded ? rows.slice(0, BREAKDOWN_LIMIT) : rows;
+    const toggle = truncatable
+        ? `<a href="#" class="g-sivacor-expand" data-key="${escapeHtml(collapsible.key)}">` +
+          (collapsible.expanded
+              ? 'Show fewer'
+              : `Show all ${rows.length}`) +
+          '</a>'
+        : '';
+    const body = shown
         .map((row) => `<tr>${columns.map((column) => `<td>${column.cell(row)}</td>`).join('')}</tr>`)
         .join('');
     return `
         <div class="g-sivacor-panel">
             <h4>${escapeHtml(title)}</h4>
             <table class="g-sivacor-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>
+            ${toggle}
         </div>`;
 }
 
@@ -132,6 +151,14 @@ const ExecutionRecordsView = View.extend({
             });
             this.offset = 0;
             this.fetch();
+        },
+        // Purely presentational, so it re-renders the data already held rather
+        // than refetching.
+        'click .g-sivacor-expand': function (event) {
+            event.preventDefault();
+            const key = this.$(event.currentTarget).data('key');
+            this.expanded[key] = !this.expanded[key];
+            this.render();
         }
     },
 
@@ -141,6 +168,9 @@ const ExecutionRecordsView = View.extend({
         // render over us.
         cancelRestRequests('fetch');
         this.filters = {};
+        // Survives filter changes: an admin who asked for every row still
+        // wants every row after narrowing the selection.
+        this.expanded = {};
         this.offset = 0;
         this.total = 0;
         this.summary = null;
@@ -215,7 +245,7 @@ const ExecutionRecordsView = View.extend({
         );
 
         const images = breakdownTable(
-            'By analysis image', 'No runs in this selection.', summary.byImage,
+            'By analysis image (most used first)', 'No runs in this selection.', summary.byImage,
             [
                 {
                     label: 'Image',
@@ -228,12 +258,13 @@ const ExecutionRecordsView = View.extend({
                         ? `<span class="g-sivacor-bad-text">${escapeHtml(row.failed)}</span>`
                         : '0')
                 }
-            ]
+            ],
+            { key: 'images', expanded: this.expanded.images }
         );
 
         // Reverse-chronological: recent days are the ones being looked at.
         const dates = breakdownTable(
-            'By day', 'No runs in this selection.',
+            'By day (most recent first)', 'No runs in this selection.',
             (summary.byDate || []).slice().reverse(),
             [
                 { label: 'Date', cell: (row) => escapeHtml(row._id) },
@@ -244,7 +275,8 @@ const ExecutionRecordsView = View.extend({
                         ? `<span class="g-sivacor-bad-text">${escapeHtml(row.failed)}</span>`
                         : '0')
                 }
-            ]
+            ],
+            { key: 'dates', expanded: this.expanded.dates }
         );
 
         return `
