@@ -1,0 +1,29 @@
+// The panels this plugin adds to the jobs plugin's detail page. Field rows
+// reuse that page's own classes, so only the grouping is defined here.
+
+.g-sivacor-job-panel
+  margin 14px 0
+  padding 10px 14px
+  border 1px solid #ddd
+  border-left-width 4px
+  border-radius 4px
+
+  h4
+    font-size 14px
+    font-weight 600
+    margin 0 0 8px
+
+  &.g-sivacor-job-failure
+    border-left-color #a94442
+
+  &.g-sivacor-job-redacted
+    border-left-color #999
+
+  // Frames and narration are kept line for line, so long lines scroll
+  // rather than wrap; the jobs plugin's viewer clips them otherwise.
+  pre.g-monospace-viewer
+    white-space pre
+    overflow-x auto
+
+.g-sivacor-muted
+  color #777
