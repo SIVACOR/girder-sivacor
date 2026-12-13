@@ -44,6 +44,7 @@ from .worker_plugin.run_submission import (
     run_tro,
     sign_tro,
     upload_workspace,
+    wants_keyed_hashing,
 )
 
 logger = logging.getLogger(__name__)
@@ -837,8 +838,9 @@ stage_schema = {
         # a per-submission key and only the final one adds plain sha256, so
         # data .sivacorignore removes never appears under a hash anyone can
         # recompute. Off, every arrangement is plain sha256 and there is no
-        # key. See run_submission._hasher.
-        "keyed_hashing": {"type": "boolean", "default": False},
+        # key. See run_submission._hasher. No "default" here: validation does
+        # not apply one, so absent-means-off lives in wants_keyed_hashing.
+        "keyed_hashing": {"type": "boolean"},
     },
     "required": ["stages"],
 }
@@ -1027,7 +1029,7 @@ class SIVACOR(Resource):
                 "trs_version": trs["version"],
                 # Read off the job by prepare_submission, like trs_version and
                 # for the same reason: it is not a chain argument.
-                "keyed_hashing": workflow.get("keyed_hashing", False),
+                "keyed_hashing": wants_keyed_hashing(workflow),
             }
         }
         if assigned:
