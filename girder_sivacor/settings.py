@@ -407,7 +407,16 @@ SettingDefault.defaults.update(
             # describe it. trov:owner/description/contact/url/name, used here
             # previously, are not terms the TROV vocabulary defines.
             "schema:name": "sivacor",
-            "schema:description": "SIVACOR AEA Infrastructure",
+            # States pruning as a declared behaviour of the system (issue
+            # #177). Deliberately names no patterns: the defaults change
+            # between releases, and the arrangements either side of the
+            # pruning performance already record exactly what was removed.
+            "schema:description": (
+                "SIVACOR AEA Infrastructure. Every run ends with a workspace "
+                "pruning step that deletes the files matching SIVACOR's default "
+                "exclusion patterns and the patterns in the replication "
+                "package's own .sivacorignore file, if it has one."
+            ),
             "schema:url": "https://sivacor.org/",
             "schema:email": "admin@sivacor.org",
             "schema:owner": {
