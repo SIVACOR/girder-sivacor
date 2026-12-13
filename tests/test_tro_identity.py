@@ -78,6 +78,9 @@ class TestDefaultProfile:
         assert profile["schema:owner"]["@type"] == "schema:Organization"
         assert profile["schema:owner"]["schema:name"] == "SIVACOR Team"
         assert "SIVACOR" in profile["schema:description"]
+        # Pruning is declared by the TRS, not left to the website (#177).
+        assert "pruning step" in profile["schema:description"]
+        assert ".sivacorignore" in profile["schema:description"]
         # trov: is still right for the vocabulary's own terms, and only those.
         assert sorted(k for k in profile if k.startswith("trov:")) == [
             "trov:hasCapability"
