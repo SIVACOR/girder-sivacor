@@ -43,7 +43,6 @@ DEFAULT_PATTERNS = [
     # Jupyter Notebook checkpoints
     ".ipynb_checkpoints/",
     # Stata/R temporary files
-    "*.smcl",
     ".Rhistory",
     ".RData",
     ".Ruserdata",
