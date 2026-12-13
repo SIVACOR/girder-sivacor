@@ -298,7 +298,14 @@ def upload_test_file(uploads_folder, user, filename):
 
 
 def submit_sivacor_job(
-    server, user, file_obj, stages, secrets=None, exception=False, resources=None
+    server,
+    user,
+    file_obj,
+    stages,
+    secrets=None,
+    exception=False,
+    resources=None,
+    keyed_hashing=None,
 ):
     """
     Helper function to submit a SIVACOR job.
@@ -327,6 +334,12 @@ def submit_sivacor_job(
                 # Omitted entirely when not asked for, so the default-resolution
                 # path is what every other test exercises.
                 **({"resources": resources} if resources is not None else {}),
+                # Likewise, so the default (plain sha256) is what they exercise.
+                **(
+                    {"keyed_hashing": keyed_hashing}
+                    if keyed_hashing is not None
+                    else {}
+                ),
             }
         ),
         type="application/json",

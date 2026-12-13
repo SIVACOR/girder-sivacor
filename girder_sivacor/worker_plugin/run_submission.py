@@ -521,7 +521,12 @@ def prepare_submission(
         # as an argument, so the chain's signature stays one an older worker
         # accepts. None for a job submitted before versions existed, which
         # _run_tro answers with the setting, as every chain did before.
-        trs_version = api.job(job_id).get("meta", {}).get("trs_version")
+        job_meta = api.job(job_id).get("meta", {})
+        trs_version = job_meta.get("trs_version")
+        # Opt-in, and read off the job for the same reason as the version
+        # above. Absent on a job submitted before it was a choice, which is
+        # the default: plain sha256.
+        keyed_hashing = bool(job_meta.get("keyed_hashing", False))
         # Move file to the submission directory
         fobj = api.file(fileId)
         telemetry["telemetry_package_bytes"] = fobj.get("size")
@@ -552,6 +557,8 @@ def prepare_submission(
                 # Outlives the job, which retention deletes first. (None removes
                 # the key, as above.)
                 "trs_version": trs_version,
+                # For the exporter's round-trip, like the size above.
+                "keyed_hashing": keyed_hashing,
             },
         )
         report(api, job_id, f"New submission: '{submission_folder['name']}' created.")
@@ -563,6 +570,7 @@ def prepare_submission(
             "queue": queue,
             "support_email": _support_email(api),
             "trs_version": trs_version,
+            "keyed_hashing": keyed_hashing,
             **telemetry,
         }
     except Exception as exc:
@@ -983,8 +991,9 @@ def fetch_images(task, api, submission):
     return submission
 
 
-#: The keyed algorithm every arrangement is hashed with, and the plain one the
-#: final arrangement adds. See :func:`_hasher`.
+#: The keyed algorithm every arrangement of a submission that opted in to
+#: keyed hashing is hashed with, and the plain one the final arrangement adds.
+#: See :func:`_hasher`.
 KEYED_ALGORITHM = "hmac-sha256"
 PLAIN_ALGORITHM = "sha256"
 
@@ -1020,7 +1029,9 @@ def _create_hmac_key(api, submission):
 def _hasher(api, submission, final):
     """The hashes an arrangement records, or ``None`` for plain sha256.
 
-    Every arrangement is hashed with ``hmac-sha256`` only, so a file present
+    Keyed hashing is opt-in per submission (``keyed_hashing`` in the
+    workflow); without it there is no key and every arrangement is plain
+    sha256. With it, every arrangement is hashed with ``hmac-sha256`` only, so a file present
     in the workspace at some point -- restricted data, before ``.sivacorignore``
     removes it -- is never recorded under a hash anyone can recompute without
     the key. Low-entropy data could otherwise be recovered from its sha256 by
@@ -1030,8 +1041,8 @@ def _hasher(api, submission, final):
     appears in, since hashes belong to the artifact, not the arrangement.
 
     The key id is the job id, already the declaration's file name. A chain
-    whose first arrangement predates keyed hashing has no key, and stays on
-    sha256: tro-utils refuses an arrangement that shares no algorithm with
+    that did not opt in, or whose first arrangement predates keyed hashing,
+    has no key, and stays on sha256 throughout: tro-utils refuses an arrangement that shares no algorithm with
     the artifacts already recorded.
     """
     if not (file_id := submission.get("hmac_key_file_id")):
@@ -1126,7 +1137,9 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
         if not arrangements:
             # The first TRO step, so the key is made here: nothing has been
             # hashed yet, and a chain that dies before this point needs none.
-            _create_hmac_key(api, submission)
+            # Only when the submission asked for it -- no key, no keyed hash.
+            if submission.get("keyed_hashing"):
+                _create_hmac_key(api, submission)
             tro.add_arrangement(
                 project_dir,
                 comment="Before executing workflow",

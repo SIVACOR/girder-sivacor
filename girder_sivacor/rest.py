@@ -702,10 +702,11 @@ def build_submission_chain(job, file, stages, secrets):
             "Record user workflow TRP",
         )
     workflow |= step(prune_workspace.s(), "Prune Workspace")
-    # Recorded even when pruning removed nothing: the final arrangement is the
-    # only one hashed with plain sha256 as well as the submission's HMAC key,
-    # so it is what lets anyone verify the published package. The prune TRP's
-    # comment says how many files went, zero included.
+    # Recorded even when pruning removed nothing: for a submission that opted
+    # in to keyed hashing, the final arrangement is the only one hashed with
+    # plain sha256 as well as the submission's HMAC key, so it is what lets
+    # anyone verify the published package. The prune TRP's comment says how
+    # many files went, zero included.
     workflow |= step(
         run_tro.s("add_arrangement", len(stages) + 1, None),
         "Record final pruned arrangement",
@@ -832,6 +833,12 @@ stage_schema = {
             },
             "additionalProperties": False,
         },
+        # Opt-in. When true, every arrangement is hashed with hmac-sha256 under
+        # a per-submission key and only the final one adds plain sha256, so
+        # data .sivacorignore removes never appears under a hash anyone can
+        # recompute. Off, every arrangement is plain sha256 and there is no
+        # key. See run_submission._hasher.
+        "keyed_hashing": {"type": "boolean", "default": False},
     },
     "required": ["stages"],
 }
@@ -1018,6 +1025,9 @@ class SIVACOR(Resource):
                 # six, and would fail every new submission with a seventh.
                 # Read off the job instead, such a worker just ignores it.
                 "trs_version": trs["version"],
+                # Read off the job by prepare_submission, like trs_version and
+                # for the same reason: it is not a chain argument.
+                "keyed_hashing": workflow.get("keyed_hashing", False),
             }
         }
         if assigned:

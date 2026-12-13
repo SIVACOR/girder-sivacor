@@ -1,4 +1,6 @@
-"""Every arrangement is hashed with a per-submission HMAC key; the last adds sha256.
+"""Keyed hashing, opt-in per submission: every arrangement is hashed with a
+per-submission HMAC key and the last adds sha256. Without the opt-in, every
+arrangement is plain sha256 and no key is made.
 
 The point is restricted data that ``.sivacorignore`` removes before publishing:
 its plain sha256 must appear nowhere in the declaration, because a low-entropy
@@ -33,8 +35,8 @@ def _read(file_id):
         return f.read()
 
 
-def _run(server, user, submission_collection, fobj, tmp_path):
-    resp = submit_sivacor_job(server, user, fobj, STAGES)
+def _run(server, user, submission_collection, fobj, tmp_path, keyed_hashing=True):
+    resp = submit_sivacor_job(server, user, fobj, STAGES, keyed_hashing=keyed_hashing)
     assertStatusOk(resp)
     job = resp.json
     assert job["status"] == 2
@@ -58,6 +60,40 @@ def _hashes(graph):
             else [artifact["trov:hash"]]
         )
     ]
+
+
+@pytest.mark.plugin("sivacor")
+def test_a_submission_that_does_not_opt_in_is_plain_sha256(
+    server,
+    db,
+    user,
+    eagerWorkerTasks,
+    fsAssetstore,
+    patched_gpg,
+    uploads_folder,
+    submission_collection,
+    tmp_path,
+):
+    fobj = upload_test_file(uploads_folder, user, "with_space_R.zip")
+    job, meta, declaration, replpack = _run(
+        server, user, submission_collection, fobj, tmp_path, keyed_hashing=None
+    )
+
+    # No key, anywhere.
+    assert "hmac_key_file_id" not in meta
+    assert meta["keyed_hashing"] is False
+    assert Item().findOne({"meta.type": "tro_hmac_key"}) is None
+
+    graph = json.loads(declaration.read_text())["@graph"][0]
+    assert {h["trov:hashAlgorithm"] for h in _hashes(graph)} == {"sha256"}
+
+    tro = TRO(filepath=str(declaration))
+    upload = os.path.join(os.path.dirname(__file__), "data", "with_space_R.zip")
+    assert tro.check_replication_package("arrangement/0", upload).is_valid
+    final = tro.check_replication_package(
+        "arrangement/2", str(replpack), subpath="project/"
+    )
+    assert final.is_valid, final
 
 
 @pytest.mark.plugin("sivacor")
