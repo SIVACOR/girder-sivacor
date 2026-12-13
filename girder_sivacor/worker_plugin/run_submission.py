@@ -31,7 +31,12 @@ from tro_utils.tro_utils import TRO
 
 from .. import sivacorignore
 from ..errors import FailureCode, SubmissionError, classify, failure_record
-from ..settings import ALWAYS_CLAIMED, CLAIMED_ON_REQUEST, PluginSettings
+from ..settings import (
+    ALWAYS_CLAIMED,
+    CLAIMED_ON_REQUEST,
+    DEFAULT_DOCS_URL,
+    PluginSettings,
+)
 from ..statuses import CANCELING, FAILED
 from ..telemetry import size_bucket
 from .girder_api import GirderApi, dump_to_zip
@@ -1067,6 +1072,25 @@ def _hasher(api, submission, final):
     )
 
 
+#: Where the docs describe the pruning step, under the deployment's docs site.
+PRUNE_DOCS_PATH = "/docs/system/#trp-artifact-filtering"
+
+
+def _prune_docs_url(api):
+    """The page a pruning TRP points at with ``rdfs:seeAlso``.
+
+    Under ``sivacor.docs_url``, so a third-party deployment links its own docs,
+    as its mail already does. A public setting, because a remote worker has no
+    Mongo; best-effort, because a link is never worth failing a TRO step over.
+    """
+    try:
+        base = api.public_settings().get(PluginSettings.DOCS_URL)
+    except Exception:
+        logger.warning("Could not read the docs URL", exc_info=True)
+        base = None
+    return (base or DEFAULT_DOCS_URL).rstrip("/") + PRUNE_DOCS_PATH
+
+
 def _plural(count, noun):
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
@@ -1199,6 +1223,9 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
             accessed_arrangement=(f"arrangement/{inumber}", "/workspace"),
             modified_arrangement=(f"arrangement/{inumber + 1}", "/workspace"),
             attrs=run.get("run_attrs", []),
+            # An {"@id": ...} node, not a bare string: JSON-LD reads a string
+            # as a literal, and this is a link to what the step does.
+            extra_attributes={"rdfs:seeAlso": {"@id": _prune_docs_url(api)}},
         )
     elif action == "add_performance":
         stages = submission.get("stages", [])
