@@ -49,6 +49,21 @@ from .worker_plugin.run_submission import (
 
 logger = logging.getLogger(__name__)
 
+#: Lets a reporting job (``runtime-stats``) read the execution records with a
+#: key that can do nothing else. Registered as an *admin* scope on purpose:
+#: Girder lets any user put any non-admin scope on their own API key, so a
+#: non-admin scope would have opened the endpoints to every account. This way
+#: the account is still an admin's, but a leaked key reads anonymous records
+#: and stops there.
+EXECUTION_RECORDS_READ_SCOPE = "sivacor.execution_records.read"
+TokenScope.describeScope(
+    EXECUTION_RECORDS_READ_SCOPE,
+    "Read SIVACOR execution records",
+    "Allows reading the anonymous per-run execution records, for reporting. "
+    "Grants no access to submissions, users or anything else.",
+    admin=True,
+)
+
 #: How long the token handed to the worker stays valid. It has to outlive the
 #: longest replication run, but it grants admin access, so not by much.
 WORKER_TOKEN_DAYS = 7
@@ -1512,14 +1527,16 @@ class SIVACOR(Resource):
         ExecutionRecord().save(document)
         return document
 
-    @access.admin
+    @access.admin(scope=EXECUTION_RECORDS_READ_SCOPE)
     @autoDescribeRoute(
         Description("List anonymous execution records.")
         .notes(
             "Admin-only. Not because the records are sensitive -- they contain "
             "no personal data -- but because they are operational reporting "
             "data with no meaning to a researcher, and an endpoint nobody needs "
-            "publicly is better closed."
+            "publicly is better closed. An admin's API key restricted to the "
+            "sivacor.execution_records.read scope is enough, so a reporting "
+            "job need not hold a full admin token."
         )
         .param("status", "Only records in this terminal state.", required=False)
         .param("errorCode", "Only failures with this code.", required=False)
@@ -1540,13 +1557,15 @@ class SIVACOR(Resource):
             "records": list(cursor),
         }
 
-    @access.admin
+    @access.admin(scope=EXECUTION_RECORDS_READ_SCOPE)
     @autoDescribeRoute(
         Description("Summarise execution records for reporting.")
         .notes(
             "The aggregation the browse view opens with. Computed in Mongo "
             "rather than by paging every record into the client, which stops "
-            "working the moment there are more records than one page."
+            "working the moment there are more records than one page. Like "
+            "the listing, it also accepts an admin's API key restricted to the "
+            "sivacor.execution_records.read scope."
         )
         .param("status", "Only records in this terminal state.", required=False)
         .param("errorCode", "Only failures with this code.", required=False)
