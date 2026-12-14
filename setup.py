@@ -46,7 +46,11 @@ requirements = [
     #   loads a declaration, the manager's sign_tro included: 0.5.x reads one
     #   hash per artifact and re-saving drops the rest, inside a TRO it then
     #   signs.
-    "tro-utils>=0.6.1",
+    #   0.7.0 writes a creator that is the TRS as a bare reference to its @id,
+    #   since trov:wasAssembledBy already defines it. We no longer pass a
+    #   creator, so against 0.6.x the TRS would be defined twice, with
+    #   different properties, which tro-checks rejects (node-defined-once).
+    "tro-utils>=0.7.0",
 ]
 
 setup(

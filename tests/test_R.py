@@ -83,9 +83,13 @@ def test_simple_run(
     assert submission_folder["meta"]["trs_version"] == pinned
     tro_file = File().load(submission_folder["meta"]["tro_file_id"], force=True)
     with File().open(tro_file) as f:
-        trs = json.load(f)["@graph"][0]["trov:wasAssembledBy"]
+        graph = json.load(f)["@graph"][0]
+    trs = graph["trov:wasAssembledBy"]
     assert trs["sivacor:trsVersion"] == pinned
     assert trs["sivacor:trsProfileSha256"] == TrsVersion().find_version(pinned)["sha256"]
+    # The TRS is credited as the creator, by reference: it is defined once,
+    # under trov:wasAssembledBy.
+    assert graph["schema:creator"] == {"@id": trs["@id"]}
 
 
 @pytest.mark.plugin("sivacor")

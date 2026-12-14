@@ -1157,7 +1157,10 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
             gpg_passphrase=settings.get(PluginSettings.TRO_GPG_PASSPHRASE),
             profile=profile.name if starts_declaration else None,
             extra_context={"sivacor": "https://vocabulary.sivacor.org/0.1/"},
-            tro_creator="SIVACOR/tro_utils",
+            # No tro_creator: the TRS that assembles and signs the TRO is its
+            # creator, which tro-utils writes as a reference to the TRS @id.
+            # The former "SIVACOR/tro_utils" credited an unidentified third
+            # organization; the tool is already recorded as trov:createdWith.
             tro_name=submission_folder["name"],
             tro_description="SIVACOR Run",
         )
