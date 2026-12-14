@@ -59,9 +59,8 @@ EXECUTION_RECORDS_READ_SCOPE = "sivacor.execution_records.read"
 TokenScope.describeScope(
     EXECUTION_RECORDS_READ_SCOPE,
     "Read SIVACOR execution records",
-    "Allows listing and summarising the anonymous per-run execution records "
-    "(GET /sivacor/execution_record and /sivacor/execution_record/summary), "
-    "and nothing else.",
+    "Allows reading the anonymous per-run execution records, for reporting. "
+    "Grants no access to submissions, users or anything else.",
     admin=True,
 )
 
@@ -1564,7 +1563,9 @@ class SIVACOR(Resource):
         .notes(
             "The aggregation the browse view opens with. Computed in Mongo "
             "rather than by paging every record into the client, which stops "
-            "working the moment there are more records than one page."
+            "working the moment there are more records than one page. Like "
+            "the listing, it also accepts an admin's API key restricted to the "
+            "sivacor.execution_records.read scope."
         )
         .param("status", "Only records in this terminal state.", required=False)
         .param("errorCode", "Only failures with this code.", required=False)

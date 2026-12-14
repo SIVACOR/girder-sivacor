@@ -9,8 +9,8 @@ import json
 
 import pytest
 from girder.constants import TokenScope
-from girder.exceptions import ValidationException
 from girder.models.api_key import ApiKey
+from girder_jobs.models.job import Job
 from pytest_girder.assertions import assertStatus, assertStatusOk
 
 from girder_sivacor.models.execution_record import ExecutionRecord
@@ -90,7 +90,15 @@ def test_a_read_scoped_key_can_do_nothing_else(server, db, admin):
         body=json.dumps({"status": "completed"}),
     )
     assertStatus(resp, 401)
-    assertStatus(server.request(path="/sivacor/usage", method="GET", token=token), 401)
+    # Admin endpoints that do carry personal data: the promise is that a leaked
+    # key reads anonymous records, so these are the ones that must stay shut.
+    for path in ("/sivacor/usage", "/sivacor/volume_usage", "/job/all"):
+        assertStatus(server.request(path=path, method="GET", token=token), 401)
+    # GET /job is public, so it answers -- but not with its owner's jobs.
+    Job().createJob(title="submission", type="sivacor_submission", user=admin)
+    jobs = server.request(path="/job", method="GET", token=token)
+    assertStatusOk(jobs)
+    assert jobs.json == []
     # Public, so not a 401 -- but the key does not authenticate as its owner.
     me = server.request(path="/user/me", method="GET", token=token)
     assertStatusOk(me)
@@ -98,21 +106,37 @@ def test_a_read_scoped_key_can_do_nothing_else(server, db, admin):
 
 
 @pytest.mark.plugin("sivacor")
-def test_a_non_admin_cannot_mint_the_read_scope(server, db, user):
+def test_the_read_scope_is_registered_as_admin_only(server, db):
     """Non-admin scopes are self-service in Girder, which is why this one is
-    registered as admin-only -- otherwise any account could read the records."""
-    with pytest.raises(ValidationException):
-        ApiKey().createApiKey(
-            user, name="reporting", scope=[EXECUTION_RECORDS_READ_SCOPE]
-        )
+    registered as admin-only -- otherwise any account could read the records.
+
+    Asserted directly because the refusal below cannot tell an admin-only
+    scope from an unregistered one: Girder rejects both the same way."""
+    assert EXECUTION_RECORDS_READ_SCOPE in TokenScope.scopeIds(admin=True)
+    assert EXECUTION_RECORDS_READ_SCOPE not in TokenScope.scopeIds(admin=False)
 
 
 @pytest.mark.plugin("sivacor")
-def test_another_scope_does_not_open_the_listing(server, db, admin):
-    token = scoped_token(admin, TokenScope.DATA_READ)
-    assertStatus(
-        server.request(path="/sivacor/execution_record", method="GET", token=token), 401
+def test_a_non_admin_cannot_mint_the_read_scope(server, db, user):
+    """Through the route a researcher would actually use."""
+    resp = server.request(
+        path="/api_key",
+        method="POST",
+        user=user,
+        params={
+            "name": "reporting",
+            "scope": json.dumps([EXECUTION_RECORDS_READ_SCOPE]),
+        },
     )
+    assertStatus(resp, 400)
+    assert "Invalid scopes" in resp.json["message"]
+
+
+@pytest.mark.plugin("sivacor")
+def test_another_scope_does_not_open_the_records(server, db, admin):
+    token = scoped_token(admin, TokenScope.DATA_READ)
+    for path in ("/sivacor/execution_record", "/sivacor/execution_record/summary"):
+        assertStatus(server.request(path=path, method="GET", token=token), 401)
 
 
 @pytest.mark.plugin("sivacor")
