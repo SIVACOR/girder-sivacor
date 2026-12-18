@@ -271,6 +271,30 @@ def submission_collection():
     return collection
 
 
+def trs_nodes(base, capabilities):
+    """A profile's capabilities and procedures, identified under ``base``.
+
+    Since tro-utils 0.8 each needs a URL the TRS controls, not a TROV term, and
+    the pipeline needs one procedure per role.
+    """
+    from girder_sivacor.settings import PROCEDURE_ROLE_KEY, PROCEDURE_ROLES
+
+    return {
+        "trov:hasCapability": [
+            {"@id": f"{base}capability/{cap.name.lower()}", "@type": cap.value}
+            for cap in capabilities
+        ],
+        "trov:hasOperatingProcedure": [
+            {
+                "@id": f"{base}procedure/{role}",
+                "@type": "trov:OperatingProcedure",
+                PROCEDURE_ROLE_KEY: role,
+            }
+            for role in PROCEDURE_ROLES
+        ],
+    }
+
+
 def upload_test_file(uploads_folder, user, filename):
     """
     Helper function to upload a test file to the uploads folder.

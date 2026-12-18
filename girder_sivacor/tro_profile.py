@@ -25,9 +25,16 @@ from urllib.parse import urlparse
 from girder.models.setting import Setting
 from girder.settings import SettingKey
 from tro_utils import TROVCapability
+from tro_utils.models.trs import TrustedResearchSystem
 
 from .models.trs_version import TrsVersion
-from .settings import CLAIMED_ON_REQUEST, REQUIRED_CAPABILITIES, PluginSettings
+from .settings import (
+    CLAIMED_ON_REQUEST,
+    PROCEDURE_ROLE_KEY,
+    PROCEDURE_ROLES,
+    REQUIRED_CAPABILITIES,
+    PluginSettings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +68,68 @@ def names_sivacor(profile):
     return _on_sivacor(identified_host(profile))
 
 
+def _owned_ids(profile):
+    """The ``@id`` of every capability and procedure ``profile`` declares."""
+    ids = []
+    for key in ("trov:hasCapability", "trov:hasOperatingProcedure"):
+        entries = profile.get(key, [])
+        if isinstance(entries, list):
+            ids += [e.get("@id") for e in entries if isinstance(e, dict)]
+    return ids
+
+
+def sivacor_owned_ids(profile):
+    """Capability and procedure ids in ``profile`` that SIVACOR's domain hosts.
+
+    Separate from :func:`names_sivacor`: a deployment that moved its TRS
+    ``@id`` but kept these would still sign TROs citing SIVACOR's description
+    of how a capability is enforced, for runs SIVACOR never supervised.
+    """
+    return [iri for iri in _owned_ids(profile) if _on_sivacor(_host(iri))]
+
+
+def conformance_problems(profile):
+    """What tro-utils would refuse about ``profile``, as one message, or None.
+
+    The same check tro-utils runs when the first TRO step loads the profile,
+    so a profile it would refuse is caught when it is saved, not after a
+    submission's analysis has run.
+    """
+    try:
+        TrustedResearchSystem.from_profile(profile)
+    except ValueError as err:
+        return str(err)
+    return None
+
+
+def procedure_problems(profile):
+    """Why the pipeline could not find its procedures in ``profile``.
+
+    Each role in :data:`PROCEDURE_ROLES` must be carried by exactly one
+    procedure, and no procedure may carry another: a misspelled role would
+    otherwise pass as a procedure no step follows, while the step it was
+    meant for found none.
+    """
+    procedures = profile.get("trov:hasOperatingProcedure", [])
+    if not isinstance(procedures, list):
+        procedures = [procedures]
+    roles = [p.get(PROCEDURE_ROLE_KEY) for p in procedures if isinstance(p, dict)]
+    problems = []
+    for role in PROCEDURE_ROLES:
+        count = roles.count(role)
+        if count != 1:
+            problems.append(
+                f"{'no' if count == 0 else count} operating procedures with "
+                f"{PROCEDURE_ROLE_KEY} {role!r}; exactly one is needed"
+            )
+    if unknown := sorted({str(r) for r in roles if r not in PROCEDURE_ROLES}):
+        problems.append(
+            f"{PROCEDURE_ROLE_KEY} {', '.join(unknown)} is not one of "
+            f"{', '.join(PROCEDURE_ROLES)}"
+        )
+    return problems
+
+
 def _declared(profile):
     capabilities = profile.get("trov:hasCapability", [])
     if not isinstance(capabilities, list):
@@ -75,13 +144,17 @@ def missing_capabilities(profile):
 
 
 def undeclared_requests(profile):
-    """``{stage field: capability}`` for each opt-in claim ``profile`` cannot back."""
+    """``{stage field: capabilities}`` for each opt-in claim ``profile`` cannot back."""
     declared = _declared(profile)
     undeclared = {}
-    for field, attr in CLAIMED_ON_REQUEST.items():
-        capability = TROVCapability.translate(attr).value
-        if capability not in declared:
-            undeclared[field] = capability
+    for field, attrs in CLAIMED_ON_REQUEST.items():
+        missing = [
+            capability
+            for capability in (TROVCapability.translate(a).value for a in attrs)
+            if capability not in declared
+        ]
+        if missing:
+            undeclared[field] = ", ".join(missing)
     return undeclared
 
 
@@ -107,13 +180,38 @@ def warnings():
             f"Research System. That misstates who certified the run {where}. "
             "Set this deployment's own profile on the SIVACOR plugin's config page."
         )
+    # Only for a profile that moved its TRS identity but not these: one still
+    # naming SIVACOR is already told to set a profile of its own, above.
+    owned = sivacor_owned_ids(profile)
+    if owned and not names_sivacor(profile) and not _on_sivacor(server_host):
+        found.append(
+            f"The TRS profile identifies {_plural_ids(owned)} on {BUILTIN_DOMAIN}, "
+            "so every TRO this deployment signs cites SIVACOR's description of "
+            "how they are enforced. Identify them by URLs this deployment "
+            "controls, describing its own enforcement."
+        )
     if missing := missing_capabilities(profile):
         found.append(
             f"The TRS profile does not declare {', '.join(missing)}, which every "
             "run claims, so every submission will fail when its run is recorded, "
             "after its analysis has run."
         )
+    # A stored profile that predates tro-utils 0.8 (TROV terms as capability
+    # ids, no procedures) saved under the old validator and is refused whole
+    # at the first TRO step -- production's is one until 13-R1 re-saves it.
+    problems = [conformance_problems(profile)] + procedure_problems(profile)
+    if problems := [problem for problem in problems if problem]:
+        found.append(
+            "Every submission will fail at its first TRO step, because the TRS "
+            "profile does not conform: " + "; ".join(problems) + "."
+        )
     return found
+
+
+def _plural_ids(ids):
+    if len(ids) == 1:
+        return "a capability or procedure"
+    return f"{len(ids)} capabilities and procedures"
 
 
 def warn_if_misconfigured():
@@ -127,6 +225,7 @@ def status():
         "profile": Setting().get(PluginSettings.TRO_PROFILE),
         "warnings": warnings(),
         "required_capabilities": [cap.value for cap in REQUIRED_CAPABILITIES],
+        "procedure_roles": list(PROCEDURE_ROLES),
     }
 
 

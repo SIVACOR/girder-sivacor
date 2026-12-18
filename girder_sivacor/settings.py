@@ -1,6 +1,6 @@
 from girder.settings import SettingDefault
+from tro_utils import TROAttributeType, TRPAttribute
 from tro_utils import TROVCapability as Caps
-from tro_utils import TRPAttribute
 
 #: The performance attributes ``execute_workflow`` claims for every stage it
 #: runs, and those it claims when the stage field naming them is true.
@@ -11,7 +11,26 @@ ALWAYS_CLAIMED = (
     TRPAttribute.NON_INTERACTIVE,
     TRPAttribute.MACHINE_ENFORCEMENT,
 )
-CLAIMED_ON_REQUEST = {"network_isolation": TRPAttribute.NET_ISOLATION}
+#: A stage run without a network cannot fetch anything, so everything it used was
+#: on the TRS before it started: both claims rest on the same container setting.
+CLAIMED_ON_REQUEST = {
+    "network_isolation": (TRPAttribute.NET_ISOLATION, TRPAttribute.REQUIRE_LOCAL_DATA)
+}
+
+#: The TRO attributes the sign step may claim, from the pruning step's two
+#: arrangements, whenever pruning removed an input or an output. Their
+#: capabilities are required because pruning runs on every submission.
+PRUNING_CLAIMS = (TROAttributeType.EXCLUDE_INPUT, TROAttributeType.EXCLUDE_OUTPUT)
+
+#: The pipeline steps a ``sivacor.tro_profile`` must declare an operating
+#: procedure for, each marked with ``sivacor:role``. A performance names its
+#: procedure by ``@id``, but the pipeline finds it by role, so a deployment can
+#: identify its procedures by any URL it controls
+#: (``development_notes/13_trov_0_2_plan.md``, 13-D3).
+PROCEDURE_ROLE_KEY = "sivacor:role"
+CONTAINER_RUN = "container-run"
+WORKSPACE_PRUNING = "workspace-pruning"
+PROCEDURE_ROLES = (CONTAINER_RUN, WORKSPACE_PRUNING)
 
 #: Capabilities a ``sivacor.tro_profile`` must declare. A profile without one
 #: of them saves fine and then fails every submission at its first performance
@@ -21,7 +40,18 @@ CLAIMED_ON_REQUEST = {"network_isolation": TRPAttribute.NET_ISOLATION}
 #: deployment that cannot isolate the network to declare that it can, in every
 #: TRO it signs; ``submit_job`` refuses a stage asking for an undeclared one
 #: instead.
-REQUIRED_CAPABILITIES = tuple(Caps.translate(attr) for attr in ALWAYS_CLAIMED)
+REQUIRED_CAPABILITIES = tuple(
+    Caps.translate(attr) for attr in ALWAYS_CLAIMED + PRUNING_CLAIMS
+)
+
+#: Where SIVACOR's own capabilities and procedures are identified, and the page
+#: each identifier redirects to (``sivacor.org/scripts/make_trs_pages.py``).
+TRS_IDS = "https://sivacor.org/trs"
+TRS_DOCS = "https://docs.sivacor.org/docs/system/"
+
+
+def _capability(capability, slug):
+    return {"@id": f"{TRS_IDS}/capability/{slug}", "@type": capability.value}
 
 
 class PluginSettings:
@@ -382,41 +412,60 @@ SettingDefault.defaults.update(
             "@id": "https://sivacor.org/",
             "rdfs:comment": "SIVACOR TRO profile",
             # A capability belongs to the TRS rather than to one declaration,
-            # so it is identified by its own term -- which is what
-            # trov:warrantedBy points at from every performance attribute
-            # claiming it. The former "trs/capability/{i}" was relative and
-            # resolved against whichever document happened to contain it,
-            # which is what an external validator flags.
-            #
-            # tro-utils >=0.5.1 would derive each @id from its @type if we
-            # omitted it; spelled out so this setting shows an admin exactly
-            # what lands in the declaration.
+            # so trov:warrantedBy names it by the same full URL everywhere.
+            # tro-utils >=0.8 refuses a TROV term here: the term names the
+            # vocabulary's class, not this TRS's capability. Each id answers
+            # 303 with the docs section describing how SIVACOR enforces it, and
+            # is permanent once a signed TRO cites it -- never change one.
             "trov:hasCapability": [
-                {"@id": Caps.ENV_ISOLATION.value, "@type": Caps.ENV_ISOLATION.value},
-                {"@id": Caps.NET_ISOLATION.value, "@type": Caps.NET_ISOLATION.value},
+                _capability(Caps.ENV_ISOLATION, "environment-isolation"),
+                _capability(Caps.NET_ISOLATION, "internet-isolation"),
+                _capability(Caps.NON_INTERACTIVE, "non-interactive-execution"),
+                _capability(Caps.MACHINE_ENFORCEMENT, "technical-enforcement"),
+                _capability(Caps.REQUIRE_LOCAL_DATA, "local-input-data"),
+                _capability(Caps.EXCLUDE_INPUT, "input-exclusion"),
+                _capability(Caps.EXCLUDE_OUTPUT, "output-exclusion"),
+            ],
+            "trov:hasOperatingProcedure": [
                 {
-                    "@id": Caps.NON_INTERACTIVE.value,
-                    "@type": Caps.NON_INTERACTIVE.value,
+                    "@id": f"{TRS_IDS}/procedure/{CONTAINER_RUN}",
+                    "@type": "trov:OperatingProcedure",
+                    PROCEDURE_ROLE_KEY: CONTAINER_RUN,
+                    "rdfs:label": "Container execution",
+                    "rdfs:comment": (
+                        "Runs one step of the researcher's workflow: the chosen "
+                        "main file, in a container from the chosen image."
+                    ),
+                    "rdfs:seeAlso": {
+                        "@id": f"{TRS_DOCS}#trs-procedure-{CONTAINER_RUN}"
+                    },
                 },
                 {
-                    "@id": Caps.MACHINE_ENFORCEMENT.value,
-                    "@type": Caps.MACHINE_ENFORCEMENT.value,
+                    "@id": f"{TRS_IDS}/procedure/{WORKSPACE_PRUNING}",
+                    "@type": "trov:OperatingProcedure",
+                    PROCEDURE_ROLE_KEY: WORKSPACE_PRUNING,
+                    "rdfs:label": "Artifact filtering",
+                    # States pruning as a declared behaviour of the system
+                    # (issue #177). Deliberately names no patterns: the
+                    # defaults change between releases, and the arrangements
+                    # either side of the pruning performance already record
+                    # exactly what was removed.
+                    "rdfs:comment": (
+                        "Every run ends with a workspace pruning step that "
+                        "deletes the files matching SIVACOR's default exclusion "
+                        "patterns and the patterns in the replication package's "
+                        "own .sivacorignore file, if it has one."
+                    ),
+                    "rdfs:seeAlso": {
+                        "@id": f"{TRS_DOCS}#trs-procedure-{WORKSPACE_PRUNING}"
+                    },
                 },
             ],
             # The TRS is a schema:Organization, so schema.org properties
             # describe it. trov:owner/description/contact/url/name, used here
             # previously, are not terms the TROV vocabulary defines.
             "schema:name": "sivacor",
-            # States pruning as a declared behaviour of the system (issue
-            # #177). Deliberately names no patterns: the defaults change
-            # between releases, and the arrangements either side of the
-            # pruning performance already record exactly what was removed.
-            "schema:description": (
-                "SIVACOR AEA Infrastructure. Every run ends with a workspace "
-                "pruning step that deletes the files matching SIVACOR's default "
-                "exclusion patterns and the patterns in the replication "
-                "package's own .sivacorignore file, if it has one."
-            ),
+            "schema:description": "SIVACOR AEA Infrastructure.",
             "schema:url": "https://sivacor.org/",
             "schema:email": "admin@sivacor.org",
             "schema:owner": {

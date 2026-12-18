@@ -25,14 +25,12 @@ from girder_sivacor.rest import build_submission_chain
 from girder_sivacor.settings import REQUIRED_CAPABILITIES, PluginSettings
 from girder_sivacor.worker_plugin.run_submission import _run_tro
 
-from .conftest import submit_sivacor_job, upload_test_file
+from .conftest import submit_sivacor_job, trs_nodes, upload_test_file
 
 OURS = {
     "@id": "https://trs.example.org/",
     "schema:name": "Example Verification Service",
-    "trov:hasCapability": [
-        {"@id": cap.value, "@type": cap.value} for cap in REQUIRED_CAPABILITIES
-    ],
+    **trs_nodes("https://trs.example.org/", REQUIRED_CAPABILITIES),
 }
 EDITED = dict(OURS, **{"schema:name": "Renamed Verification Service"})
 

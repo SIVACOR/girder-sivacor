@@ -20,7 +20,7 @@ from girder_jobs.constants import JobStatus
 from girder_jobs.models.job import Job as JobModel
 from girder_oauth.providers import addProvider
 from girder_oauth.settings import PluginSettings as OAuthSettings
-from tro_utils.models.trs import is_conforming_capability_id, is_conforming_trs_id
+from tro_utils.models.trs import is_conforming_trs_id
 
 from .auth.orcid import ORCID
 from .chain import chain_query
@@ -34,8 +34,10 @@ from .notifications import (
 from .rest import SIVACOR, get_submission_child_jobs
 from .settings import PluginSettings, support_email
 from .tro_profile import (
+    conformance_problems,
     current_version,
     missing_capabilities,
+    procedure_problems,
     record_reset_profile,
     record_saved_profile,
     warn_if_misconfigured,
@@ -142,23 +144,17 @@ def _validate_tro_profile(doc):
             "(e.g. 'https://sivacor.org/') or a compact IRI whose prefix is "
             f"not 'trov' (e.g. 'ex:trs'); got {value['@id']!r}."
         )
-    # Each capability is referenced by trov:warrantedBy from every performance
-    # attribute claiming it, so a relative id here ends up repeated through the
-    # whole declaration -- and is what an external validator rejects.
-    for capability in value.get("trov:hasCapability", []):
-        if not isinstance(capability, dict) or "@type" not in capability:
-            raise ValidationException(
-                "Each trov:hasCapability entry must be an object with a "
-                f"@type; got {capability!r}."
-            )
-        capability_id = capability.get("@id", capability["@type"])
-        if not is_conforming_capability_id(capability_id):
-            raise ValidationException(
-                "A capability @id must name the capability the same way in "
-                "every declaration, so it has to be a compact or absolute "
-                "IRI -- usually the capability's own term, e.g. "
-                f"'{capability['@type']}'; got {capability_id!r}."
-            )
+    # Everything tro-utils checks when the first TRO step loads the profile:
+    # capability and procedure ids that are full URLs and not TROV terms, no
+    # keys it refuses, and so on. Its message names each problem.
+    if problem := conformance_problems(value):
+        raise ValidationException(problem)
+    if problems := procedure_problems(value):
+        raise ValidationException(
+            "The TRO profile must declare one operating procedure for each "
+            "step of SIVACOR's pipeline, marked with sivacor:role, or every "
+            "submission fails when its run is recorded: " + "; ".join(problems) + "."
+        )
     # tro-utils matches a claimed attribute to a capability by @type, and
     # refuses the performance when none matches -- which would fail every
     # submission after its analysis had already run.

@@ -50,7 +50,13 @@ requirements = [
     #   since trov:wasAssembledBy already defines it. We no longer pass a
     #   creator, so against 0.6.x the TRS would be defined twice, with
     #   different properties, which tro-checks rejects (node-defined-once).
-    "tro-utils>=0.7.0",
+    #   0.8.0 writes TROV 0.2: capability ids must be URLs rather than TROV
+    #   terms, performances name an operating procedure and a command, and TRO
+    #   attributes exist. It refuses to load a TROV 0.1 declaration, so a chain
+    #   started on 0.7 cannot be finished on it (13-R2 of
+    #   development_notes/13_trov_0_2_plan.md). The rc floor is for the feature
+    #   branch only; production waits for 0.8.0 final (13-D4).
+    "tro-utils>=0.8.0rc1",
 ]
 
 setup(

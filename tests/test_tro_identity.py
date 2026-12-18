@@ -25,9 +25,9 @@ from tro_utils.models.trs import (
     UNIDENTIFIED_TRS_ID,
     TrustedResearchSystem,
     is_conforming_trs_id,
+    is_conforming_trs_owned_id,
 )
 
-from girder_sivacor import is_conforming_capability_id
 from girder_sivacor.settings import PluginSettings
 from girder_sivacor.worker_plugin.run_submission import _run_instant
 
@@ -78,12 +78,19 @@ class TestDefaultProfile:
         assert profile["schema:owner"]["@type"] == "schema:Organization"
         assert profile["schema:owner"]["schema:name"] == "SIVACOR Team"
         assert "SIVACOR" in profile["schema:description"]
-        # Pruning is declared by the TRS, not left to the website (#177).
-        assert "pruning step" in profile["schema:description"]
-        assert ".sivacorignore" in profile["schema:description"]
+        # Pruning is declared by the TRS, not left to the website (#177) --
+        # since TROV 0.2 by the operating procedure the pruning TRP follows.
+        (pruning,) = [
+            p
+            for p in profile["trov:hasOperatingProcedure"]
+            if p["sivacor:role"] == "workspace-pruning"
+        ]
+        assert "pruning step" in pruning["rdfs:comment"]
+        assert ".sivacorignore" in pruning["rdfs:comment"]
         # trov: is still right for the vocabulary's own terms, and only those.
         assert sorted(k for k in profile if k.startswith("trov:")) == [
-            "trov:hasCapability"
+            "trov:hasCapability",
+            "trov:hasOperatingProcedure",
         ]
 
     def test_schema_properties_reach_the_declaration(self):
@@ -109,41 +116,47 @@ class TestDefaultProfile:
 
 
 class TestCapabilityIdentity:
-    """Capabilities are named by their own term, not a relative id.
+    """Capabilities and procedures are named by URLs SIVACOR controls.
 
     trov:warrantedBy on every performance attribute points at the capability
-    that justifies it. A relative id like "trs/capability/1" resolves against
-    whichever document contains it, so an external validator rejects it --
-    and because the warrant copies the profile's @id, one bad entry repeats
-    through the whole declaration.
+    that justifies it, and trov:procedure at the procedure a performance
+    followed. A relative id like "trs/capability/1" resolves against whichever
+    document contains it, and since tro-utils 0.8 (TROV 0.2) a TROV term like
+    "trov:CanIsolateEnvironment" is refused too: it names the vocabulary's
+    class, not this TRS's capability.
     """
 
-    def test_profile_capabilities_use_their_own_term(self):
-        capabilities = _default_profile()["trov:hasCapability"]
-        assert capabilities, "the profile should declare capabilities"
-        for capability in capabilities:
-            assert capability["@id"] == capability["@type"]
-            assert is_conforming_capability_id(capability["@id"])
+    def _owned(self):
+        profile = _default_profile()
+        return profile["trov:hasCapability"] + profile["trov:hasOperatingProcedure"]
+
+    def test_profile_ids_are_sivacor_urls(self):
+        """Each answers 303 with its docs section (13-D2), and is permanent."""
+        for node in self._owned():
+            assert node["@id"].startswith("https://sivacor.org/trs/")
+            assert is_conforming_trs_owned_id(node["@id"])
 
     def test_warrants_conform(self):
         """What the external check actually inspects."""
         trs = TrustedResearchSystem.from_profile(_default_profile())
         for capability in trs.to_jsonld()["trov:hasCapability"]:
-            assert is_conforming_capability_id(capability["@id"])
+            assert is_conforming_trs_owned_id(capability["@id"])
 
     @pytest.mark.plugin("sivacor")
-    def test_validator_rejects_a_relative_capability_id(self, server):
+    @pytest.mark.parametrize("bad", ["trs/capability/1", "trov:CanIsolateEnvironment"])
+    def test_validator_rejects_a_nonconforming_capability_id(self, server, bad):
         profile = dict(_default_profile())
         profile["trov:hasCapability"] = [
-            {"@id": "trs/capability/1", "@type": "trov:CanIsolateEnvironment"}
+            dict(cap, **{"@id": bad}) if cap["@type"] == "trov:CanIsolateEnvironment" else cap
+            for cap in profile["trov:hasCapability"]
         ]
-        with pytest.raises(ValidationException, match="compact or absolute"):
+        with pytest.raises(ValidationException, match="absolute IRI"):
             Setting().set(PluginSettings.TRO_PROFILE, profile)
 
     @pytest.mark.plugin("sivacor")
     def test_validator_rejects_a_capability_without_a_type(self, server):
         profile = dict(_default_profile())
-        profile["trov:hasCapability"] = [{"@id": "trov:CanIsolateEnvironment"}]
+        profile["trov:hasCapability"] = [{"@id": "https://sivacor.org/trs/x"}]
         with pytest.raises(ValidationException, match="@type"):
             Setting().set(PluginSettings.TRO_PROFILE, profile)
 
