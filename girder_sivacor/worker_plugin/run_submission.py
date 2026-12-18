@@ -26,6 +26,7 @@ from girder.constants import AccessType
 from girder_client import HttpError
 from girder_worker.app import app
 from girder_worker.utils import JobStatus
+from tro_utils import TROAttributeType, TRPAttribute
 from tro_utils.models.hashing import Hasher
 from tro_utils.tro_utils import TRO
 
@@ -34,7 +35,10 @@ from ..errors import FailureCode, SubmissionError, classify, failure_record
 from ..settings import (
     ALWAYS_CLAIMED,
     CLAIMED_ON_REQUEST,
-    DEFAULT_DOCS_URL,
+    CONTAINER_RUN,
+    PROCEDURE_ROLE_KEY,
+    PRUNING_CLAIMS,
+    WORKSPACE_PRUNING,
     PluginSettings,
 )
 from ..statuses import CANCELING, FAILED
@@ -1072,23 +1076,87 @@ def _hasher(api, submission, final):
     )
 
 
-#: Where the docs describe the pruning step, under the deployment's docs site.
-PRUNE_DOCS_PATH = "/docs/system/#trp-artifact-filtering"
+def _procedure_id(tro, role):
+    """The ``@id`` of the procedure the declaration's TRS marks with ``role``.
 
-
-def _prune_docs_url(api):
-    """The page a pruning TRP points at with ``rdfs:seeAlso``.
-
-    Under ``sivacor.docs_url``, so a third-party deployment links its own docs,
-    as its mail already does. A public setting, because a remote worker has no
-    Mongo; best-effort, because a link is never worth failing a TRO step over.
+    Read from the declaration rather than the setting, so a performance names
+    a procedure of the profile the submission is pinned to. The profile's
+    validator requires each role exactly once (13-D3 of
+    ``development_notes/13_trov_0_2_plan.md``).
     """
-    try:
-        base = api.public_settings().get(PluginSettings.DOCS_URL)
-    except Exception:
-        logger.warning("Could not read the docs URL", exc_info=True)
-        base = None
-    return (base or DEFAULT_DOCS_URL).rstrip("/") + PRUNE_DOCS_PATH
+    trs = tro.data["@graph"][0]["trov:wasAssembledBy"]
+    procedures = trs.get("trov:hasOperatingProcedure", [])
+    if not isinstance(procedures, list):
+        procedures = [procedures]
+    for procedure in procedures:
+        if procedure.get(PROCEDURE_ROLE_KEY) == role:
+            return procedure["@id"]
+    raise RuntimeError(
+        f"The TRS profile declares no operating procedure with "
+        f"{PROCEDURE_ROLE_KEY} {role!r}"
+    )
+
+
+def _add_tro_attributes(tro):
+    """Claim what the finished declaration shows about the TRO as a whole.
+
+    Derived from the declaration alone, never from the workspace, so a claim
+    cannot disagree with the record it is signed with -- and the sign step,
+    which calls this, stays workspace-free on the manager (13-D7).
+
+    * ``trov:IdentifiesAllInputData`` when every execution performance claims
+      ``trov:RequiredInputDataLocalBeforeRun``: nothing was reachable but the
+      workspace, which the arrangements hash. Warranted by those claims.
+    * ``trov:InputsExcluded`` / ``trov:OutputsExcluded`` when pruning removed
+      a path that was in the first arrangement / one that was not.
+    """
+    container_run = _procedure_id(tro, CONTAINER_RUN)
+    pruning = _procedure_id(tro, WORKSPACE_PRUNING)
+    performances = tro.list_performances()
+
+    local_data = TRPAttribute.REQUIRE_LOCAL_DATA.value
+    runs = [p for p in performances if _procedure_of(p) == container_run]
+    warrants = [
+        next(
+            (a["@id"] for a in _performance_attributes_of(run) if a["@type"] == local_data),
+            None,
+        )
+        for run in runs
+    ]
+    if runs and all(warrants):
+        tro.add_attribute(TROAttributeType.IDENTIFIES_ALL_INPUT, warranted_by=warrants)
+
+    prune = next((p for p in performances if _procedure_of(p) == pruning), None)
+    if prune is None:
+        return
+    before = tro.get_arrangement_path_hash_map(_arrangement_of(prune, "accessed"))
+    after = tro.get_arrangement_path_hash_map(_arrangement_of(prune, "contributed"))
+    initial = tro.get_arrangement_path_hash_map("arrangement/0")
+    removed = set(before) - set(after)
+    for claim, found in zip(
+        PRUNING_CLAIMS, (removed & set(initial), removed - set(initial))
+    ):
+        if found:
+            tro.add_attribute(claim)
+
+
+def _procedure_of(performance):
+    procedure = performance.get("trov:procedure")
+    return procedure.get("@id") if isinstance(procedure, dict) else procedure
+
+
+def _performance_attributes_of(performance):
+    attributes = performance.get("trov:hasPerformanceAttribute", [])
+    return attributes if isinstance(attributes, list) else [attributes]
+
+
+def _arrangement_of(performance, direction):
+    key = {
+        "accessed": "trov:accessedArrangement",
+        "contributed": "trov:contributedToArrangement",
+    }[direction]
+    (binding,) = performance[key]
+    return binding["trov:arrangement"]["@id"]
 
 
 def _plural(count, noun):
@@ -1226,9 +1294,9 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
             accessed_arrangement=(f"arrangement/{inumber}", "/workspace"),
             modified_arrangement=(f"arrangement/{inumber + 1}", "/workspace"),
             attrs=run.get("run_attrs", []),
-            # An {"@id": ...} node, not a bare string: JSON-LD reads a string
-            # as a literal, and this is a link to what the step does.
-            extra_attributes={"rdfs:seeAlso": {"@id": _prune_docs_url(api)}},
+            # The procedure carries the link to the docs describing the step,
+            # once, in the TRS -- not a per-performance rdfs:seeAlso.
+            procedure=_procedure_id(tro, WORKSPACE_PRUNING),
         )
     elif action == "add_performance":
         stages = submission.get("stages", [])
@@ -1247,8 +1315,14 @@ def _run_tro(task, api, submission, action, inumber, condition, stage_index=None
             modified_arrangement=(f"arrangement/{inumber + 1}", "/workspace"),
             attrs=run.get("run_attrs", []),
             extra_attributes=extra_attributes,
+            procedure=_procedure_id(tro, CONTAINER_RUN),
+            command=run.get("command"),
         )
     elif action == "sign":
+        # First, so the signature covers the claims: request_timestamp() saves
+        # the declaration before hashing it. A failed timestamp uploads nothing,
+        # and the retry derives them again from the declaration it downloads.
+        _add_tro_attributes(tro)
         tro.request_timestamp()
 
         for meta_key, filename, nice_name in zip(
@@ -1360,8 +1434,15 @@ def _performance_attributes(api, folder_id, stage_num):
     if not files:
         return None
     data = json.loads(b"".join(api.file_chunks(files[0]["_id"])))
-    # Namespace the bare keys; anything already prefixed is left alone.
-    return {f"sivacor:{key}": value for key, value in data.items() if ":" not in key}
+    # Namespace the bare keys; anything already prefixed is left alone. A None
+    # is left out: TRACE 0.2 forbids null in a declaration (value-not-null),
+    # and in the TRO absent already says what None says in the file -- e.g.
+    # RequestedDiskGB for a run that asked for no volume.
+    return {
+        f"sivacor:{key}": value
+        for key, value in data.items()
+        if ":" not in key and value is not None
+    }
 
 
 @app.task(queue=DISPATCH_QUEUE, bind=True)
@@ -1411,13 +1492,18 @@ def execute_workflow(task, api, submission, stage, env_vars):
     # validator, so a claim added here must be added to the lists it reads.
     attrs = [attr.value for attr in ALWAYS_CLAIMED]
     attrs += [
-        attr.value for field, attr in CLAIMED_ON_REQUEST.items() if stage.get(field, False)
+        attr.value
+        for field, requested in CLAIMED_ON_REQUEST.items()
+        if stage.get(field, False)
+        for attr in requested
     ]
     submission["runs"].append(
         {
             "run_start_time": start_time.isoformat(),
             "run_end_time": end_time.isoformat(),
             "run_attrs": attrs,
+            # Recorded by recorded_run, which alone knows it; trov:command.
+            "command": submission.pop("run_command", None),
         }
     )
 

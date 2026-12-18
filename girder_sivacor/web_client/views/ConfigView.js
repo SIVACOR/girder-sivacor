@@ -152,11 +152,16 @@ const ConfigView = View.extend({
     _showProfile(status) {
         this.$('#g-sivacor-trs-profile').val(JSON.stringify(status.profile || {}, null, 2));
         const required = status.required_capabilities;
+        const roles = status.procedure_roles || [];
         this.$('.g-sivacor-trs-required').text(
             `Every run claims attributes backed by ${required.join(', ')}, ` +
-            'so the profile must declare each of them in trov:hasCapability. ' +
-            'Without trov:CanProvideInternetIsolation, submissions asking for ' +
-            'network isolation are refused.');
+            'so the profile must declare each of them in trov:hasCapability, ' +
+            'each identified by a full URL this deployment controls (not a trov: term). ' +
+            'Without trov:CanProvideInternetIsolation and ' +
+            'trov:CanRequireInputDataLocalBeforeRun, submissions asking for ' +
+            'network isolation are refused. trov:hasOperatingProcedure must ' +
+            `declare one procedure for each of ${roles.join(', ')}, ` +
+            'marked with that value in sivacor:role; its @id can be any URL.');
         const warnings = this.$('.g-sivacor-trs-warnings');
         const list = warnings.find('.g-sivacor-trs-warnings-list').empty();
         for (const message of status.warnings) {

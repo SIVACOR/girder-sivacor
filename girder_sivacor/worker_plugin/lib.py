@@ -6,6 +6,7 @@ import math
 import os
 import queue
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -2623,6 +2624,10 @@ def recorded_run(api, submission, stage, env_vars):
         + os.path.join(target_workspace_dir, "project", sub_dir)
     )
     logger.info("Running Tale with command: " + " ".join(entrypoint + [command]))
+    # The argv the container runs, as one string, for the TRP's trov:command.
+    # docker-py shlex-splits a string command, so splitting it here gives the
+    # same argv, and joining it quotes each argument so the string round-trips.
+    submission["run_command"] = shlex.join(entrypoint + shlex.split(command))
     if is_matlab(image_reference):
         user = "1001:100"
         read_only = False  # Matlab needs write access to its home dir for preferences, so we set

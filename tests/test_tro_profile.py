@@ -23,21 +23,21 @@ from girder_sivacor.rest import SIVACOR
 from girder_sivacor.settings import (
     ALWAYS_CLAIMED,
     CLAIMED_ON_REQUEST,
+    PRUNING_CLAIMS,
     REQUIRED_CAPABILITIES,
     PluginSettings,
 )
 
-from .conftest import submit_sivacor_job, upload_test_file
+from .conftest import submit_sivacor_job, trs_nodes, upload_test_file
 
 NET = TROVCapability.NET_ISOLATION.value
+LOCAL = TROVCapability.REQUIRE_LOCAL_DATA.value
 
 OURS = {
     "@id": "https://trs.example.org/",
     "schema:name": "Example Verification Service",
     "schema:url": "https://example.org/",
-    "trov:hasCapability": [
-        {"@id": cap.value, "@type": cap.value} for cap in REQUIRED_CAPABILITIES
-    ],
+    **trs_nodes("https://trs.example.org/", REQUIRED_CAPABILITIES),
 }
 
 #: SIVACOR's profile as an older seed stored it: a bare @id, the pre-schema.org
@@ -155,11 +155,16 @@ def test_the_warnings_are_logged(server, caplog):
 
 
 def test_only_what_every_run_claims_is_required():
-    """An opt-in claim's capability is not forced on a deployment that lacks it."""
+    """An opt-in claim's capability is not forced on a deployment that lacks it.
+
+    Every run claims ALWAYS_CLAIMED, and pruning runs on every submission, so
+    the sign step may claim either PRUNING_CLAIMS on any of them.
+    """
     assert {cap.name for cap in REQUIRED_CAPABILITIES} == {
-        attr.name for attr in ALWAYS_CLAIMED
+        attr.name for attr in ALWAYS_CLAIMED + PRUNING_CLAIMS
     }
     assert NET not in {cap.value for cap in REQUIRED_CAPABILITIES}
+    assert LOCAL not in {cap.value for cap in REQUIRED_CAPABILITIES}
     assert set(CLAIMED_ON_REQUEST) == {"network_isolation"}
 
 
@@ -223,7 +228,93 @@ def test_the_default_profile_backs_network_isolation():
     assert tro_profile.undeclared_requests(
         SettingDefault.defaults[PluginSettings.TRO_PROFILE]
     ) == {}
-    assert tro_profile.undeclared_requests(OURS) == {"network_isolation": NET}
+    assert tro_profile.undeclared_requests(OURS) == {
+        "network_isolation": f"{NET}, {LOCAL}"
+    }
+    # Both claims rest on the one container setting, so both are needed.
+    with_net = dict(OURS, **trs_nodes(OURS["@id"], REQUIRED_CAPABILITIES + (
+        TROVCapability.NET_ISOLATION,
+    )))
+    assert tro_profile.undeclared_requests(with_net) == {"network_isolation": LOCAL}
+
+
+# --- TROV 0.2: procedures, and identifiers that are not ours ----------------
+
+
+@pytest.mark.plugin("sivacor")
+def test_a_profile_that_moved_only_its_trs_id_is_warned_about(server):
+    """It would cite SIVACOR's account of how each capability is enforced."""
+    Setting().set(SettingKey.SERVER_ROOT, "https://girder.example.org")
+    profile = dict(
+        SettingDefault.defaults[PluginSettings.TRO_PROFILE],
+        **{"@id": "https://trs.example.org/", "schema:url": "https://example.org/"},
+    )
+    Setting().set(PluginSettings.TRO_PROFILE, profile)
+    assert _identity_warnings() == []
+    (message,) = tro_profile.warnings()
+    assert "9 capabilities and procedures on sivacor.org" in message
+
+
+@pytest.mark.plugin("sivacor")
+def test_a_stored_profile_from_before_trov_0_2_is_warned_about(server):
+    """Capability ids that are TROV terms: tro-utils 0.8 refuses the profile.
+
+    Production's stored profile has this shape until it is saved again (13-R1).
+    """
+    Setting().set(SettingKey.SERVER_ROOT, "https://girder.example.org")
+    profile = dict(OURS)
+    profile["trov:hasCapability"] = [
+        dict(cap, **{"@id": cap["@type"]}) for cap in OURS["trov:hasCapability"]
+    ]
+    _store_unvalidated(profile)
+    (message,) = tro_profile.warnings()
+    assert message.startswith("Every submission will fail at its first TRO step")
+    assert "TROV term" in message
+
+
+@pytest.mark.plugin("sivacor")
+@pytest.mark.parametrize(
+    "roles, complaint",
+    [
+        (["container-run"], "no operating procedures with sivacor:role 'workspace-pruning'"),
+        (
+            ["container-run", "workspace-pruning", "workspace-pruning"],
+            "2 operating procedures with sivacor:role 'workspace-pruning'",
+        ),
+        (
+            ["container-run", "workspace-pruning", "container-runn"],
+            "sivacor:role container-runn is not one of",
+        ),
+    ],
+)
+def test_each_pipeline_step_needs_exactly_one_procedure(server, roles, complaint):
+    """A step whose procedure is missing would fail every submission after it ran."""
+    profile = dict(OURS)
+    profile["trov:hasOperatingProcedure"] = [
+        {
+            "@id": f"https://trs.example.org/procedure/{i}",
+            "@type": "trov:OperatingProcedure",
+            "sivacor:role": role,
+        }
+        for i, role in enumerate(roles)
+    ]
+    with pytest.raises(ValidationException, match=complaint):
+        Setting().set(PluginSettings.TRO_PROFILE, profile)
+
+
+@pytest.mark.plugin("sivacor")
+def test_a_procedure_id_is_free(server):
+    """Found by role, so any URL the deployment controls will do (13-D3)."""
+    profile = dict(OURS)
+    profile["trov:hasOperatingProcedure"] = [
+        {
+            "@id": f"https://example.org/docs/#{role}",
+            "@type": "trov:OperatingProcedure",
+            "sivacor:role": role,
+        }
+        for role in ("container-run", "workspace-pruning")
+    ]
+    assert Setting().set(PluginSettings.TRO_PROFILE, profile)
 
 
 # --- the endpoints the config page uses -------------------------------------

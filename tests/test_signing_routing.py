@@ -13,6 +13,7 @@ material during the transition, nothing looks wrong.
 from unittest import mock
 
 import pytest
+from girder.settings import SettingDefault
 
 from girder_sivacor.settings import PluginSettings
 from girder_sivacor.worker_plugin.routing import (
@@ -116,8 +117,17 @@ def _run(action, inumber=0, condition=None):
         ) as tro_cls,
         mock.patch("girder_sivacor.worker_plugin.run_submission.os.remove"),
     ):
+        # The declaration's TRS, which is where a performance's procedure is
+        # looked up -- by sivacor:role, from the pinned profile.
+        tro_cls.return_value.data = {
+            "@graph": [{"trov:wasAssembledBy": _default_profile()}]
+        }
         _run_tro(mock.MagicMock(), api, submission, action, inumber, condition)
     return api, tro_cls
+
+
+def _default_profile():
+    return SettingDefault.defaults[PluginSettings.TRO_PROFILE]
 
 
 @pytest.mark.parametrize(
