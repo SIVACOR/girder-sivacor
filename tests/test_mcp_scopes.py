@@ -12,13 +12,19 @@ import json
 from unittest import mock
 
 import pytest
+from girder import events
 from girder.constants import TokenScope
 from girder.models.setting import Setting
 from girder.models.token import Token
 from girder.models.user import User
-from girder_jobs.constants import REST_LIST_JOB_TOKEN_SCOPE, JobStatus
+from girder_jobs.constants import (
+    REST_CREATE_JOB_TOKEN_SCOPE,
+    REST_LIST_JOB_TOKEN_SCOPE,
+    JobStatus,
+)
 from girder_jobs.models.job import Job
 from girder_mcp_auth.scopes import mcp_scopes
+from girder_plugin_worker.event_handlers import attachJobInfoSpec
 from pytest_girder.assertions import assertStatus, assertStatusOk
 
 from girder_sivacor.rest import USER_VOLUME_QUOTA_FIELD
@@ -175,3 +181,74 @@ def test_an_mcp_token_reads_child_jobs(server, user):
     )
     assertStatusOk(resp)
     assert resp.json == []
+
+
+
+@pytest.mark.plugin("sivacor")
+def test_no_job_response_to_mcp_carries_its_token(server, user, admin):
+    """jobInfoSpec holds a live jobs.job_<id> token that can PUT /job/:id, and
+    what an MCP client reads lands in its LLM provider's transcript. Dropped for
+    MCP tokens only: girder_worker reads it out of POST /job's response to
+    publish every chain step after the head."""
+    spec = {"headers": {"Girder-Token": "live"}, "url": "http://girder/x"}
+    job = Job().createJob(
+        title="Run", type="sivacor_submission", public=False, user=user
+    )
+    Job().updateJob(job, status=JobStatus.QUEUED, otherFields={"jobInfoSpec": spec})
+    head = Job().createJob(
+        title="Head",
+        type="celery",
+        public=False,
+        user=user,
+        args=[None, None, None, str(job["_id"])],
+    )
+    Job().updateJob(head, otherFields={"jobInfoSpec": spec})
+    token = mcp_token(user, SIVACOR)
+
+    resp = server.request(path=f"/job/{job['_id']}", token=token)
+    assertStatusOk(resp)
+    assert "jobInfoSpec" not in resp.json
+
+    resp = server.request(
+        path="/job", token=token, params={"types": '["sivacor_submission"]'}
+    )
+    assertStatusOk(resp)
+    assert [j["_id"] for j in resp.json] == [str(job["_id"])]
+    assert "jobInfoSpec" not in resp.json[0]
+
+    resp = server.request(path=f"/job/{job['_id']}/children", token=token)
+    assertStatusOk(resp)
+    assert [child["_id"] for child in resp.json] == [str(head["_id"])]
+    assert "jobInfoSpec" not in resp.json[0]
+
+    # Not hidden outright: a session still sees it.
+    resp = server.request(path=f"/job/{job['_id']}", user=user)
+    assertStatusOk(resp)
+    assert resp.json["jobInfoSpec"] == spec
+
+    resp = server.request(
+        path=f"/sivacor/job/{job['_id']}/cancel", method="PUT", token=token
+    )
+    assertStatusOk(resp)
+    assert "jobInfoSpec" not in resp.json
+
+
+@pytest.mark.plugin("sivacor")
+def test_the_worker_still_gets_each_steps_token(server, admin):
+    """What girder_worker's nongirder_context does for every chain step after
+    the head, with the token the chain is built with (rest.py)."""
+    worker = Token().createToken(
+        user=admin,
+        days=1,
+        scope=[TokenScope.USER_AUTH, REST_CREATE_JOB_TOKEN_SCOPE],
+    )
+    # The worker plugin attaches it on save in production; it is not loaded here.
+    with events.bound("model.job.save.after", "test", attachJobInfoSpec):
+        resp = server.request(
+            path="/job",
+            method="POST",
+            token=worker,
+            params={"title": "Step", "type": "celery", "args": "[]", "kwargs": "{}"},
+        )
+    assertStatusOk(resp)
+    assert resp.json["jobInfoSpec"]["headers"]["Girder-Token"]
