@@ -454,6 +454,10 @@ def add_public_settings(self, event):
         PluginSettings.BANNER_ENABLED,
         PluginSettings.BANNER_MESSAGE,
         PluginSettings.UPLOADS_FOLDER_NAME,
+        # So a client finds submission folders under the collection the server
+        # uses, instead of assuming the default name. Folder access is still
+        # Girder's to check; the name grants nothing.
+        PluginSettings.SUBMISSION_COLLECTION_NAME,
         PluginSettings.SUPPORT_EMAIL,
         PluginSettings.DOCS_URL,
         # Read-only here, like every key in this list: the UI uses it to tell
