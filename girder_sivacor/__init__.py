@@ -16,8 +16,9 @@ from girder.models.user import User
 from girder.plugin import GirderPlugin, getPlugin, registerPluginStaticContent
 from girder.utility import mail_utils, setting_utilities
 from girder.utility.model_importer import ModelImporter
-from girder_jobs.constants import JobStatus
+from girder_jobs.constants import REST_LIST_JOB_TOKEN_SCOPE, JobStatus
 from girder_jobs.models.job import Job as JobModel
+from girder_mcp_auth.scopes import register_mcp_scope
 from girder_oauth.providers import addProvider
 from girder_oauth.settings import PluginSettings as OAuthSettings
 from tro_utils.models.trs import is_conforming_capability_id, is_conforming_trs_id
@@ -31,7 +32,11 @@ from .notifications import (
     email_urls,
     set_submission_status,
 )
-from .rest import SIVACOR, get_submission_child_jobs
+from .rest import (
+    SIVACOR,
+    SIVACOR_SCOPE,
+    get_submission_child_jobs,
+)
 from .settings import PluginSettings, support_email
 from .tro_profile import (
     current_version,
@@ -477,6 +482,32 @@ def cancel_jobs(event):
         JobModel().cancelJob(child_job)
 
 
+def register_mcp_scopes(info):
+    """Offer SIVACOR to MCP clients (12-D8 of
+    development_notes/12_mcp_server_plan.md).
+
+    One scope, implying the core ones its tools need, so the consent page names
+    one thing a researcher recognises rather than four Girder internals -- which
+    is why its description says what the implied scopes open, too. Not split
+    into read and submit: nobody connects only to look, and a split would put a
+    second consent screen in the middle of every first submission.
+    """
+    getPlugin("mcp_auth").load(info)
+    register_mcp_scope(
+        REST_LIST_JOB_TOKEN_SCOPE,
+        "Read your jobs",
+        "See your jobs, their progress and their logs.",
+    )
+    register_mcp_scope(
+        SIVACOR_SCOPE,
+        "Run SIVACOR submissions",
+        "Upload replication packages, submit them to run in your name, watch "
+        "and cancel them, and download their results. Cannot delete a "
+        "submission or set secrets.",
+        implies=(TokenScope.DATA_WRITE, REST_LIST_JOB_TOKEN_SCOPE),
+    )
+
+
 class SIVACORPlugin(GirderPlugin):
     DISPLAY_NAME = "SIVACOR"
 
@@ -520,6 +551,7 @@ class SIVACORPlugin(GirderPlugin):
 
         info["apiRoot"].sivacor = SIVACOR()
         getPlugin("jobs").load(info)
+        register_mcp_scopes(info)
         events.bind("jobs.cancel", "sivacor", cancel_jobs)
         # Workers report progress over REST, so this fires here rather than in
         # the worker process as it used to.

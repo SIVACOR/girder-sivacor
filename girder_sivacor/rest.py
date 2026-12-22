@@ -20,7 +20,11 @@ from girder.models.token import Token
 from girder.models.user import User
 from girder.utility.assetstore_utilities import getAssetstoreAdapter
 from girder.utility.filesystem_assetstore_adapter import FilesystemAssetstoreAdapter
-from girder_jobs.constants import REST_CREATE_JOB_TOKEN_SCOPE, JobStatus
+from girder_jobs.constants import (
+    REST_CREATE_JOB_TOKEN_SCOPE,
+    REST_LIST_JOB_TOKEN_SCOPE,
+    JobStatus,
+)
 from girder_jobs.models.job import Job
 from girder_plugin_worker.utils import getWorkerApiUrl
 
@@ -63,6 +67,13 @@ TokenScope.describeScope(
     "Grants no access to submissions, users or anything else.",
     admin=True,
 )
+
+#: The one scope an MCP client is granted (12-D8 of
+#: development_notes/12_mcp_server_plan.md), registered with girder-mcp-auth in
+#: the plugin's load(). Every endpoint an MCP tool calls names it, or a core
+#: scope it implies: an endpoint without a scope answers an MCP token as if
+#: nobody were logged in (a public one silently, with the anonymous view).
+SIVACOR_SCOPE = "sivacor"
 
 #: How long the token handed to the worker stays valid. It has to outlive the
 #: longest replication run, but it grants admin access, so not by much.
@@ -904,8 +915,9 @@ class SIVACOR(Resource):
         self.route("GET", ("workflow_schema",), self.get_workflow_schema)
         self.route("GET", ("fs", "manifest"), self.get_fs_manifest)
         self.route("DELETE", ("submission", ":id"), self.delete_submission)
+        self.route("PUT", ("job", ":id", "cancel"), self.cancel_submission)
 
-    @access.user
+    @access.user(scope=TokenScope.DATA_READ)
     @autoDescribeRoute(
         Description("Report whether a file's stored bytes match its document.")
         .notes(
@@ -943,7 +955,7 @@ class SIVACOR(Resource):
             "complete": stored is None or stored == declared,
         }
 
-    @access.user
+    @access.user(scope=SIVACOR_SCOPE)
     @autoDescribeRoute(
         Description("Submit a job to SIVACOR.")
         .modelParam(
@@ -970,6 +982,19 @@ class SIVACOR(Resource):
         user = self.getCurrentUser()
         if active := self._active_submission(user):
             raise self._active_submission_error(active)
+
+        # girder-mcp-auth marks the tokens it issues (mcp-auth D2). Refused here
+        # rather than only in the MCP server, because an MCP token works against
+        # this API directly (mcp-auth D10): tool arguments land in the LLM
+        # provider's transcript, so a secret must never travel as one (12-D5).
+        via_mcp = "mcp" in (self.getCurrentToken() or {})
+        if via_mcp and workflow.get("env_secrets"):
+            raise RestException(
+                "Secrets cannot be submitted through an MCP client, because what "
+                "it sends is seen by its language model. Submit this workflow "
+                "from the SIVACOR web interface instead.",
+                code=400,
+            )
 
         # Before anything is created, and before a worker is asked for: an
         # incomplete upload cannot be run, and finding that out on the worker
@@ -1045,6 +1070,11 @@ class SIVACOR(Resource):
                 # Read off the job by prepare_submission, like trs_version and
                 # for the same reason: it is not a chain argument.
                 "keyed_hashing": wants_keyed_hashing(workflow),
+                # On the job, which is deleted with the submission -- never in
+                # the execution record, whose lawfulness rests on carrying no
+                # more than its allow-list (12-D7). "api" is everything else:
+                # the web UI and any session or API-key client.
+                "submitted_via": "mcp" if via_mcp else "api",
             }
         }
         if assigned:
@@ -2157,7 +2187,7 @@ class SIVACOR(Resource):
             image: {"software": image_software(image)} for image in self._get_tags()
         }
 
-    @access.public
+    @access.public(scope=SIVACOR_SCOPE)
     @autoDescribeRoute(
         Description("Get the worker sizes a submission may ask for.")
         .notes(
@@ -2198,7 +2228,7 @@ class SIVACOR(Resource):
             "default": default_worker_size(),
         }
 
-    @access.public
+    @access.public(scope=SIVACOR_SCOPE)
     @autoDescribeRoute(
         Description("Get the caller's own scratch-volume allowance.").notes(
             "'max_gb' is 0 for anyone not approved, which is the default for "
@@ -2621,6 +2651,31 @@ class SIVACOR(Resource):
             "linkUrl": file.get("linkUrl"),
         }
 
+    @access.user(scope=SIVACOR_SCOPE)
+    @filtermodel(model=Job)
+    @autoDescribeRoute(
+        Description("Cancel a SIVACOR submission.")
+        .notes(
+            "What PUT /job/:id/cancel does, for submissions only. That endpoint "
+            "needs a full session, so an MCP client (whose token never carries "
+            "one) could not cancel through it; this one takes the sivacor scope. "
+            "The submission folder then reads 'canceling' until the worker has "
+            "finished with it."
+        )
+        .modelParam(
+            "id",
+            "The ID of the submission job.",
+            model=Job,
+            level=AccessType.WRITE,
+            includeLog=False,
+        )
+        .errorResponse("Not a SIVACOR submission.", 400)
+    )
+    def cancel_submission(self, job):
+        if job["type"] != "sivacor_submission":
+            raise RestException("Not a SIVACOR submission.", code=400)
+        return Job().cancelJob(job)
+
     @access.user
     @autoDescribeRoute(
         Description("Delete a SIVACOR submission job and its associated data.")
@@ -2710,7 +2765,7 @@ class SIVACOR(Resource):
         )
 
 
-@access.public
+@access.public(scope=REST_LIST_JOB_TOKEN_SCOPE)
 @autoDescribeRoute(
     Description("Get submission child jobs for a given job.").modelParam(
         "id",
