@@ -155,6 +155,20 @@ def finished_mcp_submission(user, minutes_ago, via="mcp"):
 
 
 @pytest.mark.plugin("sivacor")
+def test_a_submission_deleted_mid_check_does_not_fail_the_request(
+    server, user, fsAssetstore, uploads_folder
+):
+    """The count says the limit is reached, but the job it counted is deleted
+    (in the web UI) before the wait is computed from it: under the limit after
+    all, not a 500."""
+    Setting().set(PluginSettings.MCP_SUBMITS_PER_HOUR, 2)
+    fobj = upload_test_file(uploads_folder, user, "with_space_R.zip")
+    with mock.patch.object(Job().collection, "count_documents", return_value=2):
+        resp = submit(server, mcp_token(user, SIVACOR), fobj)
+    assertStatusOk(resp)
+
+
+@pytest.mark.plugin("sivacor")
 def test_mcp_submissions_are_rate_limited(server, user, fsAssetstore, uploads_folder):
     """12-D9, in Girder: the MCP server's own count is gone with every restart,
     and an MCP token can call this endpoint without it (mcp-auth D10)."""

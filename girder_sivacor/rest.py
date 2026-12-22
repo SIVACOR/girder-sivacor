@@ -1175,8 +1175,13 @@ class SIVACOR(Resource):
             Job()
             .find(query, sort=[("created", -1)], fields=["created"])
             .skip(limit - 1)
-            .limit(1)
+            .limit(1),
+            None,
         )
+        if boundary is None:
+            # Deleted in the web UI between the count and this find, so the
+            # window is under the limit after all.
+            return
         frees_at = _naive_utc(boundary["created"]) + datetime.timedelta(hours=1)
         seconds = max(1, math.ceil((frees_at - now).total_seconds()))
         minutes = math.ceil(seconds / 60)
