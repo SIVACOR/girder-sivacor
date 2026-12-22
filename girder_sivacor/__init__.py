@@ -303,6 +303,18 @@ def _validate_volume_total_gb(doc):
     return value
 
 
+@setting_utilities.validator(PluginSettings.MCP_SUBMITS_PER_HOUR)
+def _validate_mcp_submits_per_hour(doc):
+    """A positive ``int``. Zero would refuse every MCP submission with a rate
+    message, when the way to turn MCP off is ``mcp_auth.enabled``."""
+    value = doc.get("value")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValidationException(
+            "MCP submits per hour must be a positive whole number."
+        )
+    return value
+
+
 @setting_utilities.validator(PluginSettings.DOCS_URL)
 def _validate_docs_url(doc):
     """An http(s) URL with a host. Never blank: every email links to it."""

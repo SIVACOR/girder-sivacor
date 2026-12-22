@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 from bson.errors import InvalidId
 from girder.api import access
 from girder.api.describe import Description, autoDescribeRoute
-from girder.api.rest import Resource, boundHandler, filtermodel
+from girder.api.rest import Resource, boundHandler, filtermodel, setResponseHeader
 from girder.constants import AccessType, TokenScope
 from girder.exceptions import AccessException, RestException, ValidationException
 from girder.models.assetstore import Assetstore
@@ -975,6 +975,7 @@ class SIVACOR(Resource):
             schema=stage_schema,
         )
         .errorResponse("You already have a submission in progress.", 409)
+        .errorResponse("Too many submissions this hour through an MCP client.", 429)
     )
     @filtermodel(model=Job)
     def submit_job(self, file, workflow):
@@ -995,6 +996,8 @@ class SIVACOR(Resource):
                 "from the SIVACOR web interface instead.",
                 code=400,
             )
+        if via_mcp:
+            self._check_mcp_submit_rate(user)
 
         # Before anything is created, and before a worker is asked for: an
         # incomplete upload cannot be run, and finding that out on the worker
@@ -1143,6 +1146,53 @@ class SIVACOR(Resource):
         if older_than is not None:
             query["_id"] = {"$lt": older_than}
         return Job().findOne(query, sort=[("created", 1)])
+
+    @staticmethod
+    def _check_mcp_submit_rate(user):
+        """Refuse an MCP submission past 12-D9's hourly limit, with a 429.
+
+        Counted from the user's own job documents, so it holds across restarts
+        and however many MCP servers there are, and needs no store of its own.
+        No lock either: two concurrent submits can both pass this count, but
+        the one-active rule's re-check after createJob lets only one of them
+        survive. A submission deleted in the web UI stops counting -- deleting
+        needs a full session, which no MCP client has (12-D4).
+        """
+        limit = Setting().get(PluginSettings.MCP_SUBMITS_PER_HOUR)
+        now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+        query = {
+            "userId": user["_id"],
+            "type": "sivacor_submission",
+            "meta.submitted_via": "mcp",
+            "created": {"$gte": now - datetime.timedelta(hours=1)},
+        }
+        if Job().collection.count_documents(query) < limit:
+            return
+        # A slot opens when the limit-th most recent leaves the window, not the
+        # oldest: the window can hold more than the limit after an admin lowers
+        # it, or after the race above.
+        boundary = next(
+            Job()
+            .find(query, sort=[("created", -1)], fields=["created"])
+            .skip(limit - 1)
+            .limit(1),
+            None,
+        )
+        if boundary is None:
+            # Deleted in the web UI between the count and this find, so the
+            # window is under the limit after all.
+            return
+        frees_at = _naive_utc(boundary["created"]) + datetime.timedelta(hours=1)
+        seconds = max(1, math.ceil((frees_at - now).total_seconds()))
+        minutes = math.ceil(seconds / 60)
+        setResponseHeader("Retry-After", str(seconds))
+        raise RestException(
+            f"Submission limit reached: at most {limit} submissions an hour "
+            f"through an AI assistant. Try again in about {minutes} "
+            f"minute{'s' if minutes != 1 else ''}, or submit from the SIVACOR "
+            "web interface.",
+            code=429,
+        )
 
     @staticmethod
     def _active_submission_error(job):
