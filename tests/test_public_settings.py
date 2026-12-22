@@ -85,3 +85,15 @@ def test_set_invalid_banner_enabled_via_rest_rejected(server, admin):
         },
     )
     assertStatus(resp, 400)
+
+
+@pytest.mark.plugin("sivacor")
+def test_public_settings_name_the_submission_collection(server):
+    """Clients (the MCP server, the editor CLI) find submission folders by it."""
+    resp = server.request(path="/system/public_settings", method="GET")
+    assertStatusOk(resp)
+    assert resp.json[PluginSettings.SUBMISSION_COLLECTION_NAME] == "Submissions"
+
+    Setting().set(PluginSettings.SUBMISSION_COLLECTION_NAME, "Runs")
+    resp = server.request(path="/system/public_settings", method="GET")
+    assert resp.json[PluginSettings.SUBMISSION_COLLECTION_NAME] == "Runs"
