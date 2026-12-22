@@ -13,11 +13,17 @@ with open("README.md") as readme_file:
 # the upload still finalises -- a file document reporting a size its blob
 # cannot deliver. tests/test_girder_upload_race.py pins the fixed behaviour;
 # see development_notes/08_girder_upload_race_plan.md.
-girder_version = "5.0.19"
+#
+# 5.0.25 is girder-mcp-auth's own floor: the first release whose OAuth plugin
+# has ALLOWED_REDIRECTS, which its sign-in depends on (mcp-auth D8).
+girder_version = "5.0.25"
 requirements = [
     "cryptography",
     f"girder>={girder_version}",
     "girder-async-routes>=0.1.3",
+    # A hard dependency, not an optional one: the plugin registers its MCP
+    # scopes at load (12-D8 of development_notes/12_mcp_server_plan.md).
+    "girder-mcp-auth>=0.2.0",
     f"girder-oauth>={girder_version}",
     f"girder-jobs>={girder_version}",
     f"girder-plugin-worker>={girder_version}",

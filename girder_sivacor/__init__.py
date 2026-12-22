@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 from bson import ObjectId
 from girder import events
 from girder.api import access
-from girder.api.rest import boundHandler, filtermodel
+from girder.api.rest import boundHandler, filtermodel, getCurrentToken
 from girder.constants import AccessType, TokenScope
 from girder.exceptions import ValidationException
 from girder.models.file import File
@@ -16,8 +16,9 @@ from girder.models.user import User
 from girder.plugin import GirderPlugin, getPlugin, registerPluginStaticContent
 from girder.utility import mail_utils, setting_utilities
 from girder.utility.model_importer import ModelImporter
-from girder_jobs.constants import JobStatus
+from girder_jobs.constants import REST_LIST_JOB_TOKEN_SCOPE, JobStatus
 from girder_jobs.models.job import Job as JobModel
+from girder_mcp_auth.scopes import register_mcp_scope
 from girder_oauth.providers import addProvider
 from girder_oauth.settings import PluginSettings as OAuthSettings
 from tro_utils.models.trs import is_conforming_capability_id, is_conforming_trs_id
@@ -31,7 +32,11 @@ from .notifications import (
     email_urls,
     set_submission_status,
 )
-from .rest import SIVACOR, get_submission_child_jobs
+from .rest import (
+    SIVACOR,
+    SIVACOR_SCOPE,
+    get_submission_child_jobs,
+)
 from .settings import PluginSettings, support_email
 from .tro_profile import (
     current_version,
@@ -477,6 +482,71 @@ def cancel_jobs(event):
         JobModel().cancelJob(child_job)
 
 
+def register_mcp_scopes(info):
+    """Offer SIVACOR to MCP clients (12-D8 of
+    development_notes/12_mcp_server_plan.md).
+
+    One scope, implying the core ones its tools need, so the consent page names
+    one thing a researcher recognises rather than four Girder internals -- which
+    is why its description says what the implied scopes open, too. Not split
+    into read and submit: nobody connects only to look, and a split would put a
+    second consent screen in the middle of every first submission.
+
+    The implied core.data.write is not confined to Uploads: Girder's POST
+    /folder and POST /folder/:id/copy take ``public`` under that scope alone,
+    so a holder can create a public folder and put a package in it. The
+    description says so rather than promise a boundary Girder does not draw.
+    """
+    getPlugin("mcp_auth").load(info)
+    register_mcp_scope(
+        REST_LIST_JOB_TOKEN_SCOPE,
+        "Read your jobs",
+        "See your jobs, their progress and their logs.",
+    )
+    register_mcp_scope(
+        SIVACOR_SCOPE,
+        "Run SIVACOR submissions",
+        "Upload replication packages, submit them to run in your name, watch "
+        "and cancel them, and download their results. This includes creating "
+        "and changing files and folders anywhere in your account that you can "
+        "write to, and those folders may be made public. Cannot delete a "
+        "submission or set secrets.",
+        implies=(TokenScope.DATA_WRITE, REST_LIST_JOB_TOKEN_SCOPE),
+    )
+
+
+#: Every route returning job documents that an MCP token can reach: the ones
+#: its tools call (12 plan, "Tools") and core's other jobs.rest.list_job routes.
+MCP_JOB_ROUTES = (
+    "get.job",
+    "get.job/all",
+    "get.job/:id",
+    "get.job/:id/children",
+    "post.sivacor/submit_job",
+    "put.sivacor/job/:id/cancel",
+)
+
+
+def strip_job_tokens_for_mcp(event):
+    """Drop ``jobInfoSpec`` from job documents returned to an MCP token.
+
+    girder_plugin_worker stores a live Girder-Token there (a 7-day
+    ``jobs.job_<id>`` token, enough to PUT /job/:id and so rewrite the job's log
+    or status), and girder_jobs exposes it at READ. What an MCP client reads
+    lands in its LLM provider's transcript (12-D5), so it must not carry one.
+
+    Only for MCP tokens, not hidden outright: girder_worker publishes every
+    chain step after the head through POST /job and takes the new step's
+    jobInfoSpec from the response (``nongirder_context.create_task_job``).
+    """
+    if "mcp" not in (getCurrentToken() or {}):
+        return
+    val = event.info["returnVal"]
+    for job in val if isinstance(val, list) else [val]:
+        if isinstance(job, dict):
+            job.pop("jobInfoSpec", None)
+
+
 class SIVACORPlugin(GirderPlugin):
     DISPLAY_NAME = "SIVACOR"
 
@@ -520,6 +590,9 @@ class SIVACORPlugin(GirderPlugin):
 
         info["apiRoot"].sivacor = SIVACOR()
         getPlugin("jobs").load(info)
+        register_mcp_scopes(info)
+        for route in MCP_JOB_ROUTES:
+            events.bind(f"rest.{route}.after", "sivacor", strip_job_tokens_for_mcp)
         events.bind("jobs.cancel", "sivacor", cancel_jobs)
         # Workers report progress over REST, so this fires here rather than in
         # the worker process as it used to.
