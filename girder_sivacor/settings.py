@@ -165,6 +165,13 @@ class PluginSettings:
     #: fleet. Fleet-wide accounting against it is C3, in the controller, where
     #: the live volume list is.
     VOLUME_TOTAL_GB = "sivacor.volume_total_gb"
+    #: Most submissions a user may make in any hour through an MCP client
+    #: (12-D9). The one-active-submission rule caps concurrency; this caps the
+    #: churn MCP makes trivial -- an agent "fixing" a package and resubmitting
+    #: in a loop, each attempt a worker boot. Enforced here rather than in the
+    #: MCP server because an MCP token works against this API directly
+    #: (mcp-auth D10) and the server's memory resets on every restart.
+    MCP_SUBMITS_PER_HOUR = "sivacor.mcp_submits_per_hour"
 
     #: Contents of ``stata.lic``, served to workers that run a Stata image.
     #:
@@ -280,6 +287,7 @@ SettingDefault.defaults.update(
         # message rather than silently spending the assetstore's quota.
         PluginSettings.VOLUMES_ENABLED: False,
         PluginSettings.VOLUME_TOTAL_GB: 0,
+        PluginSettings.MCP_SUBMITS_PER_HOUR: 10,
         # ONE entry, matching what production runs today (SIVACOR_OS_FLAVOR is
         # m3.large). A single rung means no submission can ask for anything
         # different, so recording the size and, later, assigning on it are both

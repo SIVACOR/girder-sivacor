@@ -8,12 +8,14 @@ tokens shaped like girder-mcp-auth's: narrow scopes, implied ones spelled out
 See 12-D8 and 12-P0 in development_notes/12_mcp_server_plan.md.
 """
 
+import datetime
 import json
 from unittest import mock
 
 import pytest
 from girder import events
 from girder.constants import TokenScope
+from girder.exceptions import ValidationException
 from girder.models.setting import Setting
 from girder.models.token import Token
 from girder.models.user import User
@@ -132,6 +134,109 @@ def test_secrets_never_arrive_through_mcp(server, user, fsAssetstore, uploads_fo
     assertStatus(resp, 400)
     assert "web interface" in resp.json["message"]
     assert Job().collection.count_documents({"type": "sivacor_submission"}) == 0
+
+
+def finished_mcp_submission(user, minutes_ago, via="mcp"):
+    """A finished submission, so the one-active rule is clear."""
+    job = Job().createJob(
+        title="Run",
+        type="sivacor_submission",
+        public=False,
+        user=user,
+        otherFields={"meta": {"submitted_via": via}},
+    )
+    created = datetime.datetime.now(datetime.UTC) - datetime.timedelta(
+        minutes=minutes_ago
+    )
+    Job().collection.update_one(
+        {"_id": job["_id"]},
+        {"$set": {"created": created, "status": JobStatus.SUCCESS}},
+    )
+
+
+@pytest.mark.plugin("sivacor")
+def test_mcp_submissions_are_rate_limited(server, user, fsAssetstore, uploads_folder):
+    """12-D9, in Girder: the MCP server's own count is gone with every restart,
+    and an MCP token can call this endpoint without it (mcp-auth D10)."""
+    Setting().set(PluginSettings.MCP_SUBMITS_PER_HOUR, 2)
+    finished_mcp_submission(user, minutes_ago=50)
+    finished_mcp_submission(user, minutes_ago=20)
+    before = Job().collection.count_documents({"type": "sivacor_submission"})
+
+    fobj = upload_test_file(uploads_folder, user, "with_space_R.zip")
+    resp = submit(server, mcp_token(user, SIVACOR), fobj)
+    assertStatus(resp, 429)
+    # The older one leaves the window in 10 minutes.
+    assert "about 10 minutes" in resp.json["message"]
+    assert 540 < int(resp.headers["Retry-After"]) <= 600
+    assert "web interface" in resp.json["message"]
+    assert Job().collection.count_documents({"type": "sivacor_submission"}) == before
+
+    # Only MCP churn is capped: the web UI is not.
+    session = Token().createToken(user=user, days=1)
+    assertStatusOk(submit(server, session, fobj))
+
+
+@pytest.mark.plugin("sivacor")
+def test_the_rate_window_is_an_hour_and_per_user(
+    server, user, admin, fsAssetstore, uploads_folder
+):
+    Setting().set(PluginSettings.MCP_SUBMITS_PER_HOUR, 2)
+    finished_mcp_submission(user, minutes_ago=61)
+    finished_mcp_submission(user, minutes_ago=90)
+    finished_mcp_submission(admin, minutes_ago=5)
+    finished_mcp_submission(admin, minutes_ago=6)
+
+    fobj = upload_test_file(uploads_folder, user, "with_space_R.zip")
+    assertStatusOk(submit(server, mcp_token(user, SIVACOR), fobj))
+
+
+@pytest.mark.plugin("sivacor")
+def test_the_wait_is_for_the_limit_th_most_recent(
+    server, user, fsAssetstore, uploads_folder
+):
+    """Lowered from a larger limit, the window holds more than the limit, and a
+    slot opens only when the third most recent leaves -- not the oldest."""
+    Setting().set(PluginSettings.MCP_SUBMITS_PER_HOUR, 3)
+    for minutes_ago in (55, 40, 30, 20, 5):
+        finished_mcp_submission(user, minutes_ago=minutes_ago)
+
+    fobj = upload_test_file(uploads_folder, user, "with_space_R.zip")
+    resp = submit(server, mcp_token(user, SIVACOR), fobj)
+    assertStatus(resp, 429)
+    assert "about 30 minutes" in resp.json["message"]
+    assert 1740 < int(resp.headers["Retry-After"]) <= 1800
+
+
+@pytest.mark.plugin("sivacor")
+def test_under_a_minute_is_one_minute(server, user, fsAssetstore, uploads_folder):
+    Setting().set(PluginSettings.MCP_SUBMITS_PER_HOUR, 1)
+    finished_mcp_submission(user, minutes_ago=59.5)
+
+    fobj = upload_test_file(uploads_folder, user, "with_space_R.zip")
+    resp = submit(server, mcp_token(user, SIVACOR), fobj)
+    assertStatus(resp, 429)
+    assert "about 1 minute," in resp.json["message"]
+    assert 1 <= int(resp.headers["Retry-After"]) <= 30
+
+
+@pytest.mark.plugin("sivacor")
+def test_only_mcp_submissions_count(server, user, fsAssetstore, uploads_folder):
+    """The web UI's own submissions do not use up the MCP allowance."""
+    Setting().set(PluginSettings.MCP_SUBMITS_PER_HOUR, 2)
+    finished_mcp_submission(user, minutes_ago=10)
+    for minutes_ago in (5, 6, 7):
+        finished_mcp_submission(user, minutes_ago=minutes_ago, via="api")
+
+    fobj = upload_test_file(uploads_folder, user, "with_space_R.zip")
+    assertStatusOk(submit(server, mcp_token(user, SIVACOR), fobj))
+
+
+@pytest.mark.plugin("sivacor")
+@pytest.mark.parametrize("value", [0, -1, True, 2.5, "10"])
+def test_the_rate_limit_must_be_a_positive_int(server, value):
+    with pytest.raises(ValidationException):
+        Setting().set(PluginSettings.MCP_SUBMITS_PER_HOUR, value)
 
 
 @pytest.mark.plugin("sivacor")
