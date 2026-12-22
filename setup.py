@@ -23,7 +23,7 @@ requirements = [
     "girder-async-routes>=0.1.3",
     # A hard dependency, not an optional one: the plugin registers its MCP
     # scopes at load (12-D8 of development_notes/12_mcp_server_plan.md).
-    "girder-mcp-auth>=0.1.0",
+    "girder-mcp-auth>=0.2.0",
     f"girder-oauth>={girder_version}",
     f"girder-jobs>={girder_version}",
     f"girder-plugin-worker>={girder_version}",
